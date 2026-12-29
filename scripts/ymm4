@@ -1,0 +1,203 @@
+#!/usr/bin/env bash
+# Launch YukkuriMovieMaker 4 (any version/folder) with the patched Wine runtime.
+# Usage: ymm4 [YMM4_DIR | path/to/YukkuriMovieMaker.exe | file.ymmp | --encode ...] [args...]
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source=common.sh
+. "$SCRIPT_DIR/common.sh"
+
+WINE_DIR="${YMM4_WINE_DIR:-$ROOT/runtime/wine-d2d1}"
+WINE="$WINE_DIR/bin/wine"
+PREFIX="${YMM4_PREFIX:-$ROOT/prefix}"
+PATCHED_D2D1="$WINE_DIR/lib/wine/x86_64-windows/d2d1.dll"
+PATCHED_DWRITE="$WINE_DIR/lib/wine/x86_64-windows/dwrite.dll"
+PATCHED_WINED3D="$WINE_DIR/lib/wine/x86_64-windows/wined3d.dll"
+
+APP_DIR=""
+EXE_NAME="YukkuriMovieMaker.exe"
+if [ $# -gt 0 ]; then
+  case "$1" in
+    -*)
+      ;;
+    *.exe)
+      if [ -f "$1" ]; then
+        APP_DIR="$(cd "$(dirname "$1")" && pwd)"
+        EXE_NAME="$(basename "$1")"
+        shift
+      fi
+      ;;
+    *)
+      if [ -d "$1" ]; then
+        APP_DIR="$(cd "$1" && pwd)"
+        shift
+      fi
+      ;;
+  esac
+fi
+
+if [ -z "$APP_DIR" ]; then
+  APP_DIR="${YMM4_DIR:-$ROOT/YMM4-official}"
+fi
+APP_IS_DEFAULT=0
+if [ "$APP_DIR" = "$ROOT/YMM4-official" ] && [ "$EXE_NAME" = "YukkuriMovieMaker.exe" ]; then
+  APP_IS_DEFAULT=1
+fi
+
+# On a fresh clone (or if the runtime/YMM4 download is missing), bootstrap
+# automatically so `./ymm4` is enough after cloning.
+NEED_BOOTSTRAP=0
+if [ ! -x "$WINE" ] || ! ymm4_wine_is_patched "$WINE_DIR"; then
+  NEED_BOOTSTRAP=1
+fi
+if [ "$APP_IS_DEFAULT" = 1 ] && [ ! -f "$APP_DIR/$EXE_NAME" ]; then
+  NEED_BOOTSTRAP=1
+fi
+if [ "$NEED_BOOTSTRAP" = 1 ] && [ "${YMM4_NO_AUTO_BOOTSTRAP:-0}" != "1" ]; then
+  if [ "$APP_IS_DEFAULT" = 1 ]; then
+    "$ROOT/scripts/bootstrap.sh"
+  else
+    "$ROOT/scripts/bootstrap.sh" --skip-ymm4
+  fi
+fi
+
+if [ ! -x "$WINE" ]; then
+  echo "Wine runtime not found: $WINE (run scripts/bootstrap.sh)" >&2
+  exit 2
+fi
+
+if [ ! -f "$APP_DIR/$EXE_NAME" ]; then
+  echo "YMM4 executable not found: $APP_DIR/$EXE_NAME" >&2
+  echo "Usage: $0 [YMM4_DIR | path/to/YukkuriMovieMaker.exe | file.ymmp | --encode ...] [args...]" >&2
+  exit 2
+fi
+
+# Auto-run setup if the prefix or patched Direct2D/DirectWrite DLL is missing or stale.
+if [ ! -f "$PREFIX/system.reg" ] \
+  || [ -e "$PREFIX/drive_c/windows/Fonts/NotoSansCJKjp-Regular.otf" ] \
+  || ! cmp -s "$PATCHED_D2D1" "$PREFIX/drive_c/windows/system32/d2d1.dll" 2>/dev/null \
+  || ! cmp -s "$PATCHED_DWRITE" "$PREFIX/drive_c/windows/system32/dwrite.dll" 2>/dev/null \
+  || ! cmp -s "$PATCHED_WINED3D" "$PREFIX/drive_c/windows/system32/wined3d.dll" 2>/dev/null; then
+  "$ROOT/scripts/setup.sh"
+fi
+
+# For a fresh YMM4 folder with no saved writer settings, seed FFmpeg writer
+# defaults so YMM4 is usable on Wine without opening the output settings.
+if [ "${YMM4_NO_FFMPEG_SHIM:-0}" != "1" ] && [ -w "$APP_DIR" ]; then
+  "$ROOT/scripts/set-ffmpeg-writer.sh" --if-missing "$APP_DIR" >/dev/null 2>&1 || true
+fi
+
+# Install the user-space FFmpeg bridge shim (YMM4's own user FFmpeg override
+# folder) so the FFmpeg writer plugin uses host Linux FFmpeg with hardware
+# encoders / libx264. Application files are not modified.
+if [ "${YMM4_NO_FFMPEG_SHIM:-0}" != "1" ] && [ -w "$APP_DIR" ] \
+    && [ -d "$APP_DIR/Resources/bin/x64/ffmpeg" ]; then
+  "$ROOT/scripts/install-ffmpeg-shim.sh" "$APP_DIR" >/dev/null 2>&1 || true
+fi
+
+# In CLI encode mode YMM4 uses the saved FFmpeg settings (Width/Height/FPS/Hz)
+# without opening the output config dialog. Sync them from the .ymmp project
+# so `--encode` also works when the project resolution differs from the saved
+# 1920x1080/60 defaults.
+if [ "${YMM4_NO_FFMPEG_SHIM:-0}" != "1" ] && [ -d "$APP_DIR/user/setting" ]; then
+  python3 - "$APP_DIR" "$@" <<'PY' >/dev/null 2>&1 || true
+import glob, json, os, sys
+app = sys.argv[1]
+args = sys.argv[2:]
+input_path = None
+for i, a in enumerate(args):
+    if a == "--encode" and i + 1 < len(args):
+        input_path = args[i + 1]
+        break
+    if a.startswith("--encode="):
+        input_path = a.split("=", 1)[1]
+        break
+if input_path:
+    if not os.path.isabs(input_path):
+        input_path = os.path.abspath(input_path)
+    if os.path.isfile(input_path):
+        with open(input_path, encoding="utf-8-sig") as f:
+            project = json.load(f)
+        timelines = project.get("Timelines") or []
+        if timelines:
+            idx = project.get("SelectedTimelineIndex", 0)
+            idx = max(0, min(int(idx), len(timelines) - 1))
+            timeline = timelines[idx]
+            info = timeline.get("VideoInfo") or {}
+            dirs = sorted((d for d in glob.glob(os.path.join(app, "user", "setting", "*")) if os.path.isdir(d)), reverse=True)
+            if dirs and info:
+                path = os.path.join(dirs[0], "YukkuriMovieMaker.Plugin.FileSource.FFmpeg.FFmpegVideoFileWriterSettings.json")
+                if os.path.isfile(path):
+                    with open(path, encoding="utf-8-sig") as f:
+                        data = json.load(f)
+                    data["Width"] = int(info.get("Width", data.get("Width", 1920)))
+                    data["Height"] = int(info.get("Height", data.get("Height", 1080)))
+                    data["FPS"] = int(info.get("FPS", data.get("FPS", 60)))
+                    data["Hz"] = int(info.get("Hz", data.get("Hz", 48000)))
+                    length = timeline.get("Length")
+                    if isinstance(length, int) and length > 0:
+                        data["Length"] = length
+                    with open(path, "w", encoding="utf-8-sig") as f:
+                        json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+PY
+fi
+
+# At runtime leave mscoree enabled (managed IL-only assemblies depend on it).
+# Never use DXVK here: this Wine build keeps Direct2D/composition on its own DXGI.
+export WINEPREFIX="$PREFIX"
+export WINEDEBUG="${YMM4_WINEDEBUG:--all}"
+export WINEDLLOVERRIDES="winedbg.exe=d"
+export YMM4_APP_DIR="$APP_DIR"
+export YMM4_LINUX_FFMPEG="$ROOT/runtime/linux-ffmpeg.py"
+
+# Start the Linux-side FFmpeg bridge server used by the Windows PE shim.
+FFMPEG_SERVER_PID=""
+cleanup_ffmpeg_server() {
+  if [ -n "$FFMPEG_SERVER_PID" ]; then
+    kill "$FFMPEG_SERVER_PID" >/dev/null 2>&1 || true
+    wait "$FFMPEG_SERVER_PID" 2>/dev/null || true
+    FFMPEG_SERVER_PID=""
+  fi
+}
+if [ "${YMM4_NO_FFMPEG_SHIM:-0}" != "1" ] \
+    && [ -f "$ROOT/runtime/linux-ffmpeg.py" ] \
+    && [ -f "$ROOT/runtime/ffmpeg-shim/ffmpeg.exe" ] \
+    && command -v python3 >/dev/null 2>&1; then
+  FFMPEG_SERVER_PORT="$(python3 - <<'PY' 2>/dev/null || true
+import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+PY
+)"
+  if [ -n "$FFMPEG_SERVER_PORT" ]; then
+    export YMM4_LINUX_FFMPEG_PORT="$FFMPEG_SERVER_PORT"
+    python3 "$ROOT/runtime/linux-ffmpeg.py" --serve --port "$FFMPEG_SERVER_PORT" &
+    FFMPEG_SERVER_PID=$!
+    trap cleanup_ffmpeg_server EXIT
+    python3 - "$FFMPEG_SERVER_PORT" <<'PY' >/dev/null 2>&1 || true
+import socket, sys, time
+port = int(sys.argv[1])
+for _ in range(100):
+    s = socket.socket()
+    try:
+        s.connect(("127.0.0.1", port))
+        s.close()
+        break
+    except OSError:
+        s.close()
+        time.sleep(0.02)
+PY
+  fi
+fi
+
+cd "$APP_DIR"
+set +e
+"$WINE" "$EXE_NAME" "$@"
+YMM4_STATUS=$?
+set -e
+cleanup_ffmpeg_server
+trap - EXIT
+exit "$YMM4_STATUS"

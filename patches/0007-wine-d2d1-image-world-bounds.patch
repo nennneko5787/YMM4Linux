@@ -1,0 +1,52 @@
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -10824,9 +10824,47 @@
+ static HRESULT STDMETHODCALLTYPE d2d_device_context_GetImageWorldBounds(ID2D1DeviceContext6 *iface,
+         ID2D1Image *image, D2D1_RECT_F *world_bounds)
+ {
+-    FIXME("iface %p, image %p, world_bounds %p stub!\n", iface, image, world_bounds);
++    struct d2d_device_context *context = impl_from_ID2D1DeviceContext(iface);
++    const D2D1_MATRIX_3X2_F *transform = &context->drawing_state.transform;
++    D2D1_RECT_F local_bounds, bounds;
++    D2D1_POINT_2F point;
++    HRESULT hr;
+ 
+-    return E_NOTIMPL;
++    TRACE("iface %p, image %p, world_bounds %p.\n", iface, image, world_bounds);
++
++    if (!image || !world_bounds)
++        return E_INVALIDARG;
++
++    if (FAILED(hr = d2d_device_context_GetImageLocalBounds(iface, image, &local_bounds)))
++        return hr;
++
++    /* GetImageWorldBounds is the image's local bounds transformed by the
++     * context's current world transform (unit mode/DPI are already reflected
++     * by GetImageLocalBounds).  Transform all four corners and take the
++     * axis-aligned bounding box. */
++    d2d_point_transform(&point, transform, local_bounds.left, local_bounds.top);
++    d2d_rect_set(&bounds, point.x, point.y, point.x, point.y);
++    d2d_point_transform(&point, transform, local_bounds.left, local_bounds.bottom);
++    d2d_rect_expand(&bounds, &point);
++    d2d_point_transform(&point, transform, local_bounds.right, local_bounds.top);
++    d2d_rect_expand(&bounds, &point);
++    d2d_point_transform(&point, transform, local_bounds.right, local_bounds.bottom);
++    d2d_rect_expand(&bounds, &point);
++
++    if (bounds.right < bounds.left)
++    {
++        float tmp = bounds.left;
++        bounds.left = bounds.right;
++        bounds.right = tmp;
++    }
++    if (bounds.bottom < bounds.top)
++    {
++        float tmp = bounds.top;
++        bounds.top = bounds.bottom;
++        bounds.bottom = tmp;
++    }
++    *world_bounds = bounds;
++    return S_OK;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d2d_device_context_GetGlyphRunWorldBounds(ID2D1DeviceContext6 *iface,

@@ -1,0 +1,15 @@
+# Downloaded/generated files; setup recreates these on each machine.
+/YMM4-official/
+/prefix/
+/runtime/wine-d2d1/
+/dist/
+/.cache/
+/.ymm4-extract.*
+/build/
+
+# Local logs / editor/OS files / Python bytecode
+*.log
+__pycache__/
+*.pyc
+.DS_Store
+*.swp

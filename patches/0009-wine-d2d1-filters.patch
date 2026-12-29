@@ -1,0 +1,2634 @@
+diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -644,6 +644,8 @@
+             ID3D11Buffer_Release(context->builtin_effect_cb);
+         if (context->builtin_effect_sampler)
+             ID3D11SamplerState_Release(context->builtin_effect_sampler);
++        if (context->builtin_effect_sampler_linear)
++            ID3D11SamplerState_Release(context->builtin_effect_sampler_linear);
+         if (context->builtin_effect_mul_bs)
+             ID3D11BlendState_Release(context->builtin_effect_mul_bs);
+         for (i = 0; i < ARRAY_SIZE(context->subpixel_bs); ++i)
+@@ -10679,6 +10681,59 @@
+     dst->bottom = (float)src->bottom;
+ }
+ 
++static BOOL d2d_rect_l_is_unbounded(const D2D1_RECT_L *rect)
++{
++    INT64 width = (INT64)rect->right - rect->left;
++    INT64 height = (INT64)rect->bottom - rect->top;
++
++    return width > 16384 || height > 16384 || width <= 0 || height <= 0
++            || rect->left < -16384 || rect->top < -16384
++            || rect->right > 16384 || rect->bottom > 16384;
++}
++
++/* Some custom effects (InnerShadowCustomEffect and friends) report an
++ * unbounded output rectangle. Direct2D clips those to the visible target
++ * region; do the same by inverting the current drawing transform from the
++ * current target bitmap bounds. */
++static BOOL d2d_device_context_get_visible_local_rect(struct d2d_device_context *context,
++        D2D1_RECT_L *rect)
++{
++    D2D1_MATRIX_3X2_F inv;
++    D2D1_POINT_2F p;
++    float xs[4], ys[4];
++    float min_x = FLT_MAX, min_y = FLT_MAX, max_x = -FLT_MAX, max_y = -FLT_MAX;
++    unsigned int i;
++
++    if (context->target.type != D2D_TARGET_BITMAP || !context->pixel_size.width
++            || !context->pixel_size.height)
++        return FALSE;
++    if (!d2d_matrix_invert(&inv, &context->drawing_state.transform))
++        return FALSE;
++    xs[0] = 0.0f; ys[0] = 0.0f;
++    xs[1] = (float)context->pixel_size.width; ys[1] = 0.0f;
++    xs[2] = (float)context->pixel_size.width; ys[2] = (float)context->pixel_size.height;
++    xs[3] = 0.0f; ys[3] = (float)context->pixel_size.height;
++    for (i = 0; i < 4; ++i)
++    {
++        d2d_point_transform(&p, &inv, xs[i], ys[i]);
++        if (!isfinite(p.x) || !isfinite(p.y))
++            return FALSE;
++        if (p.x < min_x) min_x = p.x;
++        if (p.x > max_x) max_x = p.x;
++        if (p.y < min_y) min_y = p.y;
++        if (p.y > max_y) max_y = p.y;
++    }
++    if (!isfinite(min_x) || !isfinite(min_y) || !isfinite(max_x) || !isfinite(max_y))
++        return FALSE;
++    rect->left = (LONG)floorf(min_x) - 2;
++    rect->top = (LONG)floorf(min_y) - 2;
++    rect->right = (LONG)ceilf(max_x) + 2;
++    rect->bottom = (LONG)ceilf(max_y) + 2;
++    return rect->right > rect->left && rect->bottom > rect->top
++            && (INT64)rect->right - rect->left <= 16384
++            && (INT64)rect->bottom - rect->top <= 16384;
++}
++
+ /* Effect-local bounds of a custom effect, computed through the transform
+  * node's MapInputRectsToOutputRect() callback like Direct2D does. Without
+  * this effects such as OutlineLite (which expands its bounds by StepPx) or
+@@ -10724,6 +10779,14 @@
+     ID2D1Transform_Release(transform);
+     if (FAILED(hr))
+         return hr;
++    if (d2d_rect_l_is_unbounded(&output_rect))
++    {
++        if (input_count && input_rects[0].right > input_rects[0].left
++                && input_rects[0].bottom > input_rects[0].top)
++            output_rect = input_rects[0];
++        else
++            memset(&output_rect, 0, sizeof(output_rect));
++    }
+     d2d_rect_f_from_l(&output_rect, bounds);
+     return S_OK;
+ }
+@@ -10844,7 +10907,16 @@
+                 ID2D1Effect_Release(effect);
+                 return S_OK;
+             }
+-            if (has_clsid && IsEqualGUID(&clsid, &CLSID_D2D1Composite))
++            if (has_clsid && (IsEqualGUID(&clsid, &CLSID_D2D1Tile)))
++            {
++                /* Tile generates a logically infinite image. Crop or the
++                 * draw stage below turn it into a finite area. */
++                *local_bounds = (D2D1_RECT_F){-100000.0f, -100000.0f, 100000.0f, 100000.0f};
++                ID2D1Effect_Release(effect);
++                return S_OK;
++            }
++            if (has_clsid && (IsEqualGUID(&clsid, &CLSID_D2D1Composite)
++                    || IsEqualGUID(&clsid, &CLSID_D2D1Blend)))
+             {
+                 BOOL have_bounds = FALSE;
+                 D2D1_RECT_F union_bounds = {0}, in_bounds;
+@@ -10961,6 +11033,65 @@
+                         d2d_rect_set(local_bounds, x1, y1, x2, y2);
+                 }
+             }
++            else if (has_clsid && IsEqualGUID(&clsid, &CLSID_D2D1Morphology))
++            {
++                UINT32 mode = 0, width = 1, height = 1;
++                float w, h;
++
++                ID2D1Effect_GetValue(effect, 0, D2D1_PROPERTY_TYPE_ENUM,
++                        (BYTE *)&mode, sizeof(mode));
++                ID2D1Effect_GetValue(effect, 1, D2D1_PROPERTY_TYPE_UINT32,
++                        (BYTE *)&width, sizeof(width));
++                ID2D1Effect_GetValue(effect, 2, D2D1_PROPERTY_TYPE_UINT32,
++                        (BYTE *)&height, sizeof(height));
++                if (width > 100) width = 100;
++                if (height > 100) height = 100;
++                w = (float)width;
++                h = (float)height;
++                if (mode == 1)
++                {
++                    local_bounds->left -= w;
++                    local_bounds->top -= h;
++                    local_bounds->right += w;
++                    local_bounds->bottom += h;
++                }
++                else
++                {
++                    local_bounds->left += w;
++                    local_bounds->top += h;
++                    local_bounds->right -= w;
++                    local_bounds->bottom -= h;
++                    if (local_bounds->right <= local_bounds->left
++                            || local_bounds->bottom <= local_bounds->top)
++                        *local_bounds = (D2D1_RECT_F){0};
++                }
++            }
++            else if (has_clsid && IsEqualGUID(&clsid, &CLSID_D2D1DirectionalBlur))
++            {
++                float sigma = 3.0f, angle = 0.0f, radius, a, mx, my;
++                UINT32 border = 0;
++
++                ID2D1Effect_GetValue(effect, D2D1_DIRECTIONALBLUR_PROP_STANDARD_DEVIATION,
++                        D2D1_PROPERTY_TYPE_FLOAT, (BYTE *)&sigma, sizeof(sigma));
++                ID2D1Effect_GetValue(effect, D2D1_DIRECTIONALBLUR_PROP_ANGLE,
++                        D2D1_PROPERTY_TYPE_FLOAT, (BYTE *)&angle, sizeof(angle));
++                ID2D1Effect_GetValue(effect, D2D1_DIRECTIONALBLUR_PROP_BORDER_MODE,
++                        D2D1_PROPERTY_TYPE_ENUM, (BYTE *)&border, sizeof(border));
++                if (sigma > 0.0f && border == 0)
++                {
++                    if (sigma > 250.0f)
++                        sigma = 250.0f;
++                    radius = ceilf(3.0f * sigma);
++                    a = angle * 3.14159265358979323846f / 180.0f;
++                    mx = ceilf(radius * fabsf(cosf(a)));
++                    my = ceilf(radius * fabsf(sinf(a)));
++
++                    local_bounds->left -= mx;
++                    local_bounds->top -= my;
++                    local_bounds->right += mx;
++                    local_bounds->bottom += my;
++                }
++            }
+             else if (has_clsid && IsEqualGUID(&clsid, &CLSID_D2D1Crop))
+             {
+                 D2D1_VECTOR_4F rect;
+@@ -11757,11 +11888,13 @@
+ }
+ 
+ 
++#define D2D_EFFECT_MAX_INPUTS 8
++
+ struct d2d_effect_vs_cb
+ {
+     struct d2d_vec4 corners[4];
+-    struct d2d_vec4 uv_rects[4];
+-    struct d2d_vec4 texel_sizes[4];
++    struct d2d_vec4 uv_rects[D2D_EFFECT_MAX_INPUTS];
++    struct d2d_vec4 texel_sizes[D2D_EFFECT_MAX_INPUTS];
+ };
+ 
+ static HRESULT d2d_device_context_update_dynamic_buffer(struct d2d_device_context *context,
+@@ -11770,6 +11903,7 @@
+     D3D11_MAPPED_SUBRESOURCE map_desc;
+     ID3D11DeviceContext *d3d_context;
+     D3D11_BUFFER_DESC buffer_desc;
++    unsigned int data_size = size;
+     HRESULT hr;
+ 
+     size = (size + 15) & ~15u;
+@@ -11809,7 +11943,8 @@
+         return hr;
+     }
+     memset(map_desc.pData, 0, buffer_desc.ByteWidth);
+-    memcpy(map_desc.pData, data, size);
++    if (data_size)
++        memcpy(map_desc.pData, data, min(data_size, buffer_desc.ByteWidth));
+     ID3D11DeviceContext_Unmap(d3d_context, (ID3D11Resource *)*buffer, 0);
+     ID3D11DeviceContext_Release(d3d_context);
+ 
+@@ -11915,6 +12050,525 @@
+     "    return sum;\n"
+     "}\n";
+ 
++
++
++struct d2d_builtin_color_cb
++{
++    float p[8][4];
++    float matrix[5][4];
++    UINT mode;
++    UINT flags;
++    UINT alpha_mode;
++    UINT aux;
++};
++
++struct d2d_builtin_spatial_cb
++{
++    float params[4];
++    UINT mode;
++    UINT pad[3];
++};
++
++#define D2D_BUILTIN_DIRBLUR_MAX_TAPS 97
++struct d2d_builtin_dirblur_cb
++{
++    float params[4];
++    float params2[4];
++    float weights[100];
++};
++
++struct d2d_builtin_tile_cb
++{
++    float tile_rect[4];
++    float in_rect[4];
++};
++
++struct d2d_builtin_mode_cb
++{
++    UINT mode;
++    UINT pad[3];
++};
++
++static const char d2d_builtin_color_ps_code[] =
++    "cbuffer color_cb : register(b0)\n"
++    "{\n"
++    "    float4 p[8];\n"
++    "    float4 m[5];\n"
++    "    uint mode;\n"
++    "    uint flags;\n"
++    "    uint alpha_mode;\n"
++    "    uint aux;\n"
++    "};\n"
++    "Texture2D src : register(t0);\n"
++    "SamplerState samp : register(s0);\n"
++    "struct ps_in\n"
++    "{\n"
++    "    float4 position : SV_POSITION;\n"
++    "    float4 scene : SCENE_POSITION;\n"
++    "    float4 uv0 : TEXCOORD0;\n"
++    "};\n"
++    "float4 unpremul(float4 c)\n"
++    "{\n"
++    "    if (c.a > 0.00001)\n"
++    "        return float4(c.rgb / c.a, c.a);\n"
++    "    return float4(0.0, 0.0, 0.0, 0.0);\n"
++    "}\n"
++    "float4 premul(float4 c)\n"
++    "{\n"
++    "    return float4(c.rgb * c.a, c.a);\n"
++    "}\n"
++    "float4 main(ps_in i) : SV_TARGET\n"
++    "{\n"
++    "    float4 c = src.SampleLevel(samp, i.uv0.xy, 0.0);\n"
++    "    float4 s;\n"
++    "    float4 o;\n"
++    "    if (mode == 0)\n"
++    "    {\n"
++    "        o = c * p[0];\n"
++    "        if (flags & 1)\n"
++    "            o = saturate(o);\n"
++    "        return o;\n"
++    "    }\n"
++    "    if (mode == 1)\n"
++    "    {\n"
++    "        s = unpremul(c);\n"
++    "        float3 sepia;\n"
++    "        sepia.r = dot(s.rgb, float3(0.393, 0.769, 0.189));\n"
++    "        sepia.g = dot(s.rgb, float3(0.349, 0.686, 0.168));\n"
++    "        sepia.b = dot(s.rgb, float3(0.272, 0.534, 0.131));\n"
++    "        sepia = lerp(s.rgb, sepia, saturate(p[0].x));\n"
++    "        return premul(float4(sepia, s.a));\n"
++    "    }\n"
++    "    if (mode == 2)\n"
++    "    {\n"
++    "        s = unpremul(c);\n"
++    "        return premul(float4(1.0 - s.rgb, s.a));\n"
++    "    }\n"
++    "    if (mode == 3)\n"
++    "    {\n"
++    "        float scale = exp2(p[0].x);\n"
++    "        o = float4(c.rgb * scale, c.a);\n"
++    "        o.rgb = min(o.rgb, o.a);\n"
++    "        return o;\n"
++    "    }\n"
++    "    if (mode == 4)\n"
++    "    {\n"
++    "        s = unpremul(c);\n"
++    "        float3 rgb;\n"
++    "        float a;\n"
++    "        if (p[0].w > 0.5) rgb.r = s.r;\n"
++    "        else rgb.r = p[0].x * pow(max(s.r, 0.0), p[0].y) + p[0].z;\n"
++    "        if (p[1].w > 0.5) rgb.g = s.g;\n"
++    "        else rgb.g = p[1].x * pow(max(s.g, 0.0), p[1].y) + p[1].z;\n"
++    "        if (p[2].w > 0.5) rgb.b = s.b;\n"
++    "        else rgb.b = p[2].x * pow(max(s.b, 0.0), p[2].y) + p[2].z;\n"
++    "        if (p[3].w > 0.5) a = s.a;\n"
++    "        else a = p[3].x * pow(max(s.a, 0.0), p[3].y) + p[3].z;\n"
++    "        if (flags & 1)\n"
++    "        {\n"
++    "            rgb = saturate(rgb);\n"
++    "            a = saturate(a);\n"
++    "        }\n"
++    "        a = saturate(a);\n"
++    "        return premul(float4(rgb, a));\n"
++    "    }\n"
++    "    if (mode == 5)\n"
++    "    {\n"
++    "        s = unpremul(c);\n"
++    "        float3 rgb;\n"
++    "        float a;\n"
++    "        rgb.r = (p[0].z > 0.5) ? s.r : s.r * p[0].y + p[0].x;\n"
++    "        rgb.g = (p[1].z > 0.5) ? s.g : s.g * p[1].y + p[1].x;\n"
++    "        rgb.b = (p[2].z > 0.5) ? s.b : s.b * p[2].y + p[2].x;\n"
++    "        a = (p[3].z > 0.5) ? s.a : s.a * p[3].y + p[3].x;\n"
++    "        if (flags & 1)\n"
++    "        {\n"
++    "            rgb = saturate(rgb);\n"
++    "            a = saturate(a);\n"
++    "        }\n"
++    "        a = saturate(a);\n"
++    "        return premul(float4(rgb, a));\n"
++    "    }\n"
++    "    if (mode == 6)\n"
++    "    {\n"
++    "        s = (alpha_mode == 2) ? c : unpremul(c);\n"
++    "        o = s.x * m[0] + s.y * m[1] + s.z * m[2] + s.w * m[3] + m[4];\n"
++    "        if (flags & 1)\n"
++    "            o = saturate(o);\n"
++    "        o.a = saturate(o.a);\n"
++    "        if (alpha_mode == 2)\n"
++    "            return o;\n"
++    "        return premul(o);\n"
++    "    }\n"
++    "    if (mode == 7)\n"
++    "    {\n"
++    "        s = unpremul(c);\n"
++    "        float3 n = float3(max((int)p[0].x, 2), max((int)p[0].y, 2), max((int)p[0].z, 2));\n"
++    "        float3 rgb = floor(saturate(s.rgb) * (n - 1.0) + 0.5) / (n - 1.0);\n"
++    "        return premul(float4(rgb, s.a));\n"
++    "    }\n"
++    "    if (mode == 8)\n"
++    "    {\n"
++    "        s = unpremul(c);\n"
++    "        float3 rgb = s.rgb;\n"
++    "        if (alpha_mode == 1)\n"
++    "            rgb = pow(max(rgb, 0.0), float3(2.2, 2.2, 2.2));\n"
++    "        float l = dot(rgb, float3(0.2126, 0.7152, 0.0722));\n"
++    "        float sw = pow(saturate(1.0 - l), 1.5);\n"
++    "        float hw = pow(saturate(l), 1.5);\n"
++    "        float sh = p[0].y;\n"
++    "        if (sh > 0.0)\n"
++    "            rgb = rgb + sh * sw * (1.0 - rgb) * 0.85;\n"
++    "        else\n"
++    "            rgb = rgb + sh * sw * rgb;\n"
++    "        float hl = p[0].x;\n"
++    "        if (hl > 0.0)\n"
++    "            rgb = rgb + hl * hw * (1.0 - rgb) * 0.85;\n"
++    "        else\n"
++    "            rgb = rgb + hl * hw * rgb;\n"
++    "        rgb = saturate(rgb);\n"
++    "        if (alpha_mode == 1)\n"
++    "            rgb = pow(rgb, float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));\n"
++    "        return premul(float4(rgb, s.a));\n"
++    "    }\n"
++    "    if (mode == 9)\n"
++    "    {\n"
++    "        s = unpremul(c);\n"
++    "        float3 key = p[0].rgb;\n"
++    "        float tol = p[0].w;\n"
++    "        float d = distance(s.rgb, key) / 1.7320508;\n"
++    "        float a = 1.0;\n"
++    "        if (flags & 2)\n"
++    "            a = smoothstep(tol, max(tol + 0.05, tol * 1.5), d);\n"
++    "        else\n"
++    "            a = (d > tol) ? 1.0 : 0.0;\n"
++    "        if (flags & 1)\n"
++    "            a = 1.0 - a;\n"
++    "        a = a * s.a;\n"
++    "        return float4(s.rgb * a, a);\n"
++    "    }\n"
++    "    return c;\n"
++    "}\n";
++
++static const char d2d_builtin_spatial_ps_code[] =
++    "cbuffer spatial_cb : register(b0)\n"
++    "{\n"
++    "    float4 params;\n"
++    "    uint mode;\n"
++    "    uint pad0;\n"
++    "    uint pad1;\n"
++    "    uint pad2;\n"
++    "};\n"
++    "Texture2D src : register(t0);\n"
++    "SamplerState samp : register(s0);\n"
++    "struct ps_in\n"
++    "{\n"
++    "    float4 position : SV_POSITION;\n"
++    "    float4 scene : SCENE_POSITION;\n"
++    "    float4 uv0 : TEXCOORD0;\n"
++    "};\n"
++    "float4 main(ps_in i) : SV_TARGET\n"
++    "{\n"
++    "    float4 c = src.SampleLevel(samp, i.uv0.xy, 0.0);\n"
++    "    float2 t = i.uv0.zw;\n"
++    "    if (mode == 0)\n"
++    "    {\n"
++    "        float4 n = src.SampleLevel(samp, i.uv0.xy + float2(0.0, -t.y), 0.0);\n"
++    "        float4 s = src.SampleLevel(samp, i.uv0.xy + float2(0.0, t.y), 0.0);\n"
++    "        float4 w = src.SampleLevel(samp, i.uv0.xy + float2(-t.x, 0.0), 0.0);\n"
++    "        float4 e = src.SampleLevel(samp, i.uv0.xy + float2(t.x, 0.0), 0.0);\n"
++    "        float4 avg = (n + s + w + e) * 0.25;\n"
++    "        float3 d = c.rgb - avg.rgb;\n"
++    "        float dl = dot(abs(d), float3(0.3333333, 0.3333333, 0.3333333));\n"
++    "        if (dl > params.y)\n"
++    "            c.rgb = c.rgb + d * params.x;\n"
++    "        return float4(saturate(c.rgb), c.a);\n"
++    "    }\n"
++    "    int w = (int)params.z;\n"
++    "    int h = (int)params.w;\n"
++    "    float4 acc = c;\n"
++    "    bool any = false;\n"
++    "    for (int dy = -h; dy <= h; ++dy)\n"
++    "    {\n"
++    "        for (int dx = -w; dx <= w; ++dx)\n"
++    "        {\n"
++    "            float2 uv = i.uv0.xy + float2((float)dx * t.x, (float)dy * t.y);\n"
++    "            bool inside = uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0;\n"
++    "            if (mode == 1)\n"
++    "            {\n"
++    "                float4 sm = inside ? src.SampleLevel(samp, uv, 0.0) : float4(0.0, 0.0, 0.0, 0.0);\n"
++    "                acc = max(acc, sm);\n"
++    "            }\n"
++    "            else if (inside)\n"
++    "            {\n"
++    "                float4 sm = src.SampleLevel(samp, uv, 0.0);\n"
++    "                if (!any)\n"
++    "                {\n"
++    "                    acc = sm;\n"
++    "                    any = true;\n"
++    "                }\n"
++    "                else\n"
++    "                {\n"
++    "                    acc = min(acc, sm);\n"
++    "                }\n"
++    "            }\n"
++    "        }\n"
++    "    }\n"
++    "    if (mode == 2 && !any)\n"
++    "        return float4(0.0, 0.0, 0.0, 0.0);\n"
++    "    return acc;\n"
++    "}\n";
++
++static const char d2d_builtin_dirblur_ps_code[] =
++    "cbuffer dir_cb : register(b0)\n"
++    "{\n"
++    "    float4 params;\n"
++    "    float4 params2;\n"
++    "    float4 weights[25];\n"
++    "};\n"
++    "Texture2D src : register(t0);\n"
++    "SamplerState samp : register(s0);\n"
++    "struct ps_in\n"
++    "{\n"
++    "    float4 position : SV_POSITION;\n"
++    "    float4 scene : SCENE_POSITION;\n"
++    "    float4 uv0 : TEXCOORD0;\n"
++    "};\n"
++    "float4 main(ps_in i) : SV_TARGET\n"
++    "{\n"
++    "    int n = max(1, (int)params.w);\n"
++    "    float radius = params.z;\n"
++    "    float hard = params2.x;\n"
++    "    float4 sum = float4(0.0, 0.0, 0.0, 0.0);\n"
++    "    for (int k = 0; k < n; ++k)\n"
++    "    {\n"
++    "        float pos = (n <= 1) ? 0.0 : ((float)k / (float)(n - 1) * 2.0 - 1.0) * radius;\n"
++    "        float2 uv = i.uv0.xy + params.xy * pos;\n"
++    "        float4 s;\n"
++    "        if (hard > 0.5)\n"
++    "            s = src.SampleLevel(samp, clamp(uv, 0.0, 1.0), 0.0);\n"
++    "        else if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0)\n"
++    "            s = float4(0.0, 0.0, 0.0, 0.0);\n"
++    "        else\n"
++    "            s = src.SampleLevel(samp, uv, 0.0);\n"
++    "        sum += s * weights[k >> 2][k & 3];\n"
++    "    }\n"
++    "    return sum;\n"
++    "}\n";
++
++static const char d2d_builtin_tile_ps_code[] =
++    "cbuffer tile_cb : register(b0)\n"
++    "{\n"
++    "    float4 tile_rect;\n"
++    "    float4 in_rect;\n"
++    "};\n"
++    "Texture2D src : register(t0);\n"
++    "SamplerState samp : register(s0);\n"
++    "struct ps_in\n"
++    "{\n"
++    "    float4 position : SV_POSITION;\n"
++    "    float4 scene : SCENE_POSITION;\n"
++    "    float4 uv0 : TEXCOORD0;\n"
++    "};\n"
++    "float4 main(ps_in i) : SV_TARGET\n"
++    "{\n"
++    "    float2 t = tile_rect.xy;\n"
++    "    float2 sz = tile_rect.zw;\n"
++    "    if (sz.x <= 0.0001) sz.x = 1.0;\n"
++    "    if (sz.y <= 0.0001) sz.y = 1.0;\n"
++    "    float2 p = i.scene.xy;\n"
++    "    float2 d = p - t;\n"
++    "    d = d - floor(d / sz) * sz;\n"
++    "    float2 q = t + d;\n"
++    "    float2 uv = (q - in_rect.xy) / in_rect.zw;\n"
++    "    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0)\n"
++    "        return float4(0.0, 0.0, 0.0, 0.0);\n"
++    "    return src.SampleLevel(samp, uv, 0.0);\n"
++    "}\n";
++
++static const char d2d_builtin_blend_ps_code[] =
++    "cbuffer blend_cb : register(b0)\n"
++    "{\n"
++    "    uint mode;\n"
++    "    uint pad0;\n"
++    "    uint pad1;\n"
++    "    uint pad2;\n"
++    "};\n"
++    "Texture2D src0 : register(t0);\n"
++    "Texture2D src1 : register(t1);\n"
++    "SamplerState samp : register(s0);\n"
++    "struct ps_in\n"
++    "{\n"
++    "    float4 position : SV_POSITION;\n"
++    "    float4 scene : SCENE_POSITION;\n"
++    "    float4 uv0 : TEXCOORD0;\n"
++    "    float4 uv1 : TEXCOORD1;\n"
++    "};\n"
++    "float lum(float3 c)\n"
++    "{\n"
++    "    return dot(c, float3(0.3, 0.59, 0.11));\n"
++    "}\n"
++    "float3 clip_color(float3 c, float l)\n"
++    "{\n"
++    "    float n = min(c.r, min(c.g, c.b));\n"
++    "    float x = max(c.r, max(c.g, c.b));\n"
++    "    if (n < 0.0)\n"
++    "        c = l + ((c - l) * l) / (l - n);\n"
++    "    if (x > 1.0)\n"
++    "        c = l + ((c - l) * (1.0 - l)) / (x - l);\n"
++    "    return c;\n"
++    "}\n"
++    "float3 set_lum(float3 c, float l)\n"
++    "{\n"
++    "    return clip_color(c + (l - lum(c)), l);\n"
++    "}\n"
++    "float3 set_sat(float3 c, float s)\n"
++    "{\n"
++    "    float mn = min(c.r, min(c.g, c.b));\n"
++    "    float mx = max(c.r, max(c.g, c.b));\n"
++    "    if (mx > mn)\n"
++    "        c = (c - mn) * (s / (mx - mn));\n"
++    "    else\n"
++    "        c = float3(0.0, 0.0, 0.0);\n"
++    "    return c;\n"
++    "}\n"
++    "float sat(float3 c)\n"
++    "{\n"
++    "    return max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));\n"
++    "}\n"
++    "float3 blend_func(uint mode, float3 f, float3 b, float2 scene)\n"
++    "{\n"
++    "    float3 r;\n"
++    "    if (mode == 0) r = f * b;\n"
++    "    else if (mode == 1) r = f + b - f * b;\n"
++    "    else if (mode == 2) r = min(f, b);\n"
++    "    else if (mode == 3) r = max(f, b);\n"
++    "    else if (mode == 4)\n"
++    "    {\n"
++    "        float rnd = frac(sin(dot(scene, float2(12.9898, 78.233))) * 43758.5453);\n"
++    "        r = lerp(b, f, step(0.5, rnd));\n"
++    "    }\n"
++    "    else if (mode == 5)\n"
++    "    {\n"
++    "        float3 low = (1.0 - min(1.0, (1.0 - b) / max(f, 0.0001))) * step(0.0001, f);\n"
++    "        r = lerp(low, float3(1.0, 1.0, 1.0), step(1.0, b));\n"
++    "    }\n"
++    "    else if (mode == 6) r = saturate(f + b - 1.0);\n"
++    "    else if (mode == 7) r = lerp(b, f, step(lum(f), lum(b)));\n"
++    "    else if (mode == 8) r = lerp(f, b, step(lum(f), lum(b)));\n"
++    "    else if (mode == 9)\n"
++    "    {\n"
++    "        float3 low = min(1.0, b / max(1.0 - f, 0.0001));\n"
++    "        r = lerp(low, float3(1.0, 1.0, 1.0), step(1.0, f));\n"
++    "    }\n"
++    "    else if (mode == 10) r = min(1.0, f + b);\n"
++    "    else if (mode == 11)\n"
++    "    {\n"
++    "        float3 low = 2.0 * f * b;\n"
++    "        float3 high = 1.0 - 2.0 * (1.0 - f) * (1.0 - b);\n"
++    "        r = lerp(low, high, step(0.5, b));\n"
++    "    }\n"
++    "    else if (mode == 12)\n"
++    "    {\n"
++    "        float3 dlow = ((16.0 * b - 12.0) * b + 4.0) * b;\n"
++    "        float3 dhigh = sqrt(max(b, 0.0));\n"
++    "        float3 d = lerp(dhigh, dlow, 1.0 - step(0.25, b));\n"
++    "        float3 low = b - (1.0 - 2.0 * f) * b * (1.0 - b);\n"
++    "        float3 high = b + (2.0 * f - 1.0) * (d - b);\n"
++    "        r = lerp(low, high, step(0.5, f));\n"
++    "    }\n"
++    "    else if (mode == 13)\n"
++    "    {\n"
++    "        float3 low = 2.0 * f * b;\n"
++    "        float3 high = 1.0 - 2.0 * (1.0 - f) * (1.0 - b);\n"
++    "        r = lerp(low, high, step(0.5, f));\n"
++    "    }\n"
++    "    else if (mode == 14)\n"
++    "    {\n"
++    "        float3 f2 = lerp(f, f - 0.5, step(0.5, f)) * 2.0;\n"
++    "        float3 burn = (1.0 - min(1.0, (1.0 - b) / max(f2, 0.0001))) * step(0.0001, f2);\n"
++    "        float3 dodge = min(1.0, b / max(1.0 - f2, 0.0001));\n"
++    "        r = lerp(burn, dodge, step(0.5, f));\n"
++    "    }\n"
++    "    else if (mode == 15) r = saturate(b + 2.0 * f - 1.0);\n"
++    "    else if (mode == 16)\n"
++    "    {\n"
++    "        float3 low = min(b, 2.0 * f);\n"
++    "        float3 high = max(b, 2.0 * f - 1.0);\n"
++    "        r = lerp(low, high, step(0.5, f));\n"
++    "    }\n"
++    "    else if (mode == 17) r = step(1.0, f + b);\n"
++    "    else if (mode == 18) r = abs(f - b);\n"
++    "    else if (mode == 19) r = f + b - 2.0 * f * b;\n"
++    "    else if (mode == 20) r = set_lum(set_sat(f, sat(b)), lum(b));\n"
++    "    else if (mode == 21) r = set_lum(set_sat(b, sat(f)), lum(b));\n"
++    "    else if (mode == 22) r = set_lum(f, lum(b));\n"
++    "    else if (mode == 23) r = set_lum(b, lum(f));\n"
++    "    else if (mode == 24) r = saturate(b - f);\n"
++    "    else if (mode == 25) r = min(1.0, b / max(f, 0.0001));\n"
++    "    else r = f;\n"
++    "    return r;\n"
++    "}\n"
++    "float4 main(ps_in i) : SV_TARGET\n"
++    "{\n"
++    "    float4 B = float4(0.0, 0.0, 0.0, 0.0);\n"
++    "    float4 F = float4(0.0, 0.0, 0.0, 0.0);\n"
++    "    if (i.uv0.x >= 0.0 && i.uv0.x <= 1.0 && i.uv0.y >= 0.0 && i.uv0.y <= 1.0)\n"
++    "        B = src0.SampleLevel(samp, i.uv0.xy, 0.0);\n"
++    "    if (i.uv1.x >= 0.0 && i.uv1.x <= 1.0 && i.uv1.y >= 0.0 && i.uv1.y <= 1.0)\n"
++    "        F = src1.SampleLevel(samp, i.uv1.xy, 0.0);\n"
++    "    float ba = B.a;\n"
++    "    float fa = F.a;\n"
++    "    float3 b = ba > 0.00001 ? B.rgb / ba : float3(0.0, 0.0, 0.0);\n"
++    "    float3 f = fa > 0.00001 ? F.rgb / fa : float3(0.0, 0.0, 0.0);\n"
++    "    float3 blended = blend_func(mode, f, b, i.scene.xy);\n"
++    "    float3 outc = blended * fa * ba + f * fa * (1.0 - ba) + b * ba * (1.0 - fa);\n"
++    "    float outa = fa * (1.0 - ba) + ba;\n"
++    "    return float4(saturate(outc), saturate(outa));\n"
++    "}\n";
++
++static const char d2d_builtin_composite_ps_code[] =
++    "cbuffer composite_cb : register(b0)\n"
++    "{\n"
++    "    uint mode;\n"
++    "    uint pad0;\n"
++    "    uint pad1;\n"
++    "    uint pad2;\n"
++    "};\n"
++    "Texture2D src0 : register(t0);\n"
++    "Texture2D src1 : register(t1);\n"
++    "SamplerState samp : register(s0);\n"
++    "struct ps_in\n"
++    "{\n"
++    "    float4 position : SV_POSITION;\n"
++    "    float4 scene : SCENE_POSITION;\n"
++    "    float4 uv0 : TEXCOORD0;\n"
++    "    float4 uv1 : TEXCOORD1;\n"
++    "};\n"
++    "float4 main(ps_in i) : SV_TARGET\n"
++    "{\n"
++    "    float4 D = float4(0.0, 0.0, 0.0, 0.0);\n"
++    "    float4 S = float4(0.0, 0.0, 0.0, 0.0);\n"
++    "    if (i.uv0.x >= 0.0 && i.uv0.x <= 1.0 && i.uv0.y >= 0.0 && i.uv0.y <= 1.0)\n"
++    "        D = src0.SampleLevel(samp, i.uv0.xy, 0.0);\n"
++    "    if (i.uv1.x >= 0.0 && i.uv1.x <= 1.0 && i.uv1.y >= 0.0 && i.uv1.y <= 1.0)\n"
++    "        S = src1.SampleLevel(samp, i.uv1.xy, 0.0);\n"
++    "    float4 o;\n"
++    "    if (mode == 0) o = S * D.a;\n"
++    "    else if (mode == 1) o = D * S.a;\n"
++    "    else if (mode == 2) o = S * D.a + D * (1.0 - S.a);\n"
++    "    else if (mode == 3) o = D * S.a + S * (1.0 - D.a);\n"
++    "    else if (mode == 4) o = S * (1.0 - D.a) + D * (1.0 - S.a);\n"
++    "    else if (mode == 5)\n"
++    "    {\n"
++    "        float3 inv = float3(D.a, D.a, D.a) - D.rgb;\n"
++    "        float3 rgb = lerp(D.rgb, inv, S.a);\n"
++    "        o = float4(rgb, D.a);\n"
++    "    }\n"
++    "    else o = S;\n"
++    "    return saturate(o);\n"
++    "}\n";
++
+ static BOOL d2d_format_is_effect_4channel(DXGI_FORMAT format)
+ {
+     switch (format)
+@@ -12011,6 +12665,30 @@
+                 goto shader_done;
+             }
+ 
++#define D2D_COMPILE_BUILTIN_PS(field, code, label) \
++            if (FAILED(hr = D3DCompile(code, sizeof(code) - 1, label, NULL, NULL, "main", "ps_4_0", 0, 0, &compiled, NULL))) \
++            { \
++                WARN("Failed to compile " label " pixel shader, hr %#lx.\n", hr); \
++                goto shader_done; \
++            } \
++            hr = ID3D11Device1_CreatePixelShader(context->d3d_device, \
++                    ID3D10Blob_GetBufferPointer(compiled), ID3D10Blob_GetBufferSize(compiled), \
++                    NULL, &device->field); \
++            ID3D10Blob_Release(compiled); \
++            compiled = NULL; \
++            if (FAILED(hr)) \
++            { \
++                WARN("Failed to create " label " pixel shader, hr %#lx.\n", hr); \
++                goto shader_done; \
++            }
++            D2D_COMPILE_BUILTIN_PS(builtin_effect_ps_color, d2d_builtin_color_ps_code, "builtin_color")
++            D2D_COMPILE_BUILTIN_PS(builtin_effect_ps_spatial, d2d_builtin_spatial_ps_code, "builtin_spatial")
++            D2D_COMPILE_BUILTIN_PS(builtin_effect_ps_dirblur, d2d_builtin_dirblur_ps_code, "builtin_dirblur")
++            D2D_COMPILE_BUILTIN_PS(builtin_effect_ps_tile, d2d_builtin_tile_ps_code, "builtin_tile")
++            D2D_COMPILE_BUILTIN_PS(builtin_effect_ps_blend, d2d_builtin_blend_ps_code, "builtin_blend")
++            D2D_COMPILE_BUILTIN_PS(builtin_effect_ps_composite, d2d_builtin_composite_ps_code, "builtin_composite")
++#undef D2D_COMPILE_BUILTIN_PS
++
+             device->builtin_effect_shaders_ready = TRUE;
+         }
+ shader_done:
+@@ -12024,10 +12702,28 @@
+                 ID3D11PixelShader_Release(device->builtin_effect_ps_alpha_mask);
+             if (device->builtin_effect_ps_blur)
+                 ID3D11PixelShader_Release(device->builtin_effect_ps_blur);
++            if (device->builtin_effect_ps_color)
++                ID3D11PixelShader_Release(device->builtin_effect_ps_color);
++            if (device->builtin_effect_ps_spatial)
++                ID3D11PixelShader_Release(device->builtin_effect_ps_spatial);
++            if (device->builtin_effect_ps_dirblur)
++                ID3D11PixelShader_Release(device->builtin_effect_ps_dirblur);
++            if (device->builtin_effect_ps_tile)
++                ID3D11PixelShader_Release(device->builtin_effect_ps_tile);
++            if (device->builtin_effect_ps_blend)
++                ID3D11PixelShader_Release(device->builtin_effect_ps_blend);
++            if (device->builtin_effect_ps_composite)
++                ID3D11PixelShader_Release(device->builtin_effect_ps_composite);
+             device->builtin_effect_ps_shadow = NULL;
+             device->builtin_effect_ps_copy = NULL;
+             device->builtin_effect_ps_alpha_mask = NULL;
+             device->builtin_effect_ps_blur = NULL;
++            device->builtin_effect_ps_color = NULL;
++            device->builtin_effect_ps_spatial = NULL;
++            device->builtin_effect_ps_dirblur = NULL;
++            device->builtin_effect_ps_tile = NULL;
++            device->builtin_effect_ps_blend = NULL;
++            device->builtin_effect_ps_composite = NULL;
+         }
+         LeaveCriticalSection(&device->shape_cs);
+         if (FAILED(hr))
+@@ -12062,6 +12758,24 @@
+                 &sampler_desc, &context->builtin_effect_sampler)))
+         {
+             WARN("Failed to create built-in effect sampler, hr %#lx.\n", hr);
++            return hr;
++        }
++    }
++
++    if (!context->builtin_effect_sampler_linear)
++    {
++        memset(&sampler_desc, 0, sizeof(sampler_desc));
++        sampler_desc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
++        sampler_desc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
++        sampler_desc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
++        sampler_desc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
++        sampler_desc.ComparisonFunc = D3D11_COMPARISON_NEVER;
++        sampler_desc.MinLOD = 0.0f;
++        sampler_desc.MaxLOD = 0.0f;
++        if (FAILED(hr = ID3D11Device1_CreateSamplerState(context->d3d_device,
++                &sampler_desc, &context->builtin_effect_sampler_linear)))
++        {
++            WARN("Failed to create linear built-in effect sampler, hr %#lx.\n", hr);
+             return hr;
+         }
+     }
+@@ -12093,14 +12807,17 @@
+ static HRESULT d2d_device_context_run_builtin_effect(struct d2d_device_context *context,
+         ID3D11PixelShader *ps, ID3D11ShaderResourceView **srvs, unsigned int srv_count,
+         struct d2d_bitmap *target, ID3D11BlendState *blend_state,
++        ID3D11SamplerState *sampler,
++        const D2D1_RECT_F *out_rect, const D2D1_RECT_F *in_rects,
+         const void *cb_data, unsigned int cb_size)
+ {
+     struct d2d_effect_vs_cb vs_cb;
+     D3D11_VIEWPORT vp;
+     D3D11_RECT scissor_rect;
+-    ID3D11ShaderResourceView *null_srvs[4] = {NULL, NULL, NULL, NULL};
++    ID3D11ShaderResourceView *null_srvs[D2D_EFFECT_MAX_INPUTS] = {NULL};
+     ID3DDeviceContextState *prev_state = NULL;
+     ID3D11DeviceContext1 *d3d_context = NULL;
++    ID3D11SamplerState *bound_sampler;
+     float width, height;
+     unsigned int i;
+     HRESULT hr;
+@@ -12121,8 +12838,11 @@
+ 
+         vs_cb.corners[i].x = x * 2.0f / width - 1.0f;
+         vs_cb.corners[i].y = 1.0f - y * 2.0f / height;
+-        vs_cb.corners[i].z = x;
+-        vs_cb.corners[i].w = y;
++        vs_cb.corners[i].z = out_rect ? (float)out_rect->left + x : x;
++        vs_cb.corners[i].w = out_rect ? (float)out_rect->top + y : y;
++    }
++    for (i = 0; i < D2D_EFFECT_MAX_INPUTS; ++i)
++    {
+         vs_cb.uv_rects[i].x = 0.0f;
+         vs_cb.uv_rects[i].y = 0.0f;
+         vs_cb.uv_rects[i].z = 1.0f;
+@@ -12131,6 +12851,23 @@
+         vs_cb.texel_sizes[i].y = 1.0f / height;
+         vs_cb.texel_sizes[i].z = 0.0f;
+         vs_cb.texel_sizes[i].w = 0.0f;
++    }
++    if (in_rects && out_rect)
++    {
++        for (i = 0; i < srv_count && i < D2D_EFFECT_MAX_INPUTS; ++i)
++        {
++            float in_width = in_rects[i].right - in_rects[i].left;
++            float in_height = in_rects[i].bottom - in_rects[i].top;
++
++            if (!(in_width > 0.0f) || !(in_height > 0.0f))
++                continue;
++            vs_cb.uv_rects[i].x = (out_rect->left - in_rects[i].left) / in_width;
++            vs_cb.uv_rects[i].y = (out_rect->top - in_rects[i].top) / in_height;
++            vs_cb.uv_rects[i].z = (out_rect->right - in_rects[i].left) / in_width;
++            vs_cb.uv_rects[i].w = (out_rect->bottom - in_rects[i].top) / in_height;
++            vs_cb.texel_sizes[i].x = 1.0f / in_width;
++            vs_cb.texel_sizes[i].y = 1.0f / in_height;
++        }
+     }
+ 
+     d2d_device_context_flush_batches(context);
+@@ -12176,7 +12913,8 @@
+         ID3D11DeviceContext1_PSSetConstantBuffers(d3d_context, 0, 1, &context->builtin_effect_cb);
+     ID3D11DeviceContext1_PSSetShader(d3d_context, ps, NULL, 0);
+     ID3D11DeviceContext1_PSSetShaderResources(d3d_context, 0, srv_count, srvs);
+-    ID3D11DeviceContext1_PSSetSamplers(d3d_context, 0, 1, &context->builtin_effect_sampler);
++    bound_sampler = sampler ? sampler : context->builtin_effect_sampler;
++    ID3D11DeviceContext1_PSSetSamplers(d3d_context, 0, 1, &bound_sampler);
+     ID3D11DeviceContext1_RSSetViewports(d3d_context, 1, &vp);
+     ID3D11DeviceContext1_RSSetScissorRects(d3d_context, 1, &scissor_rect);
+     ID3D11DeviceContext1_RSSetState(d3d_context, context->rs);
+@@ -12254,14 +12992,14 @@
+     cb.direction[1] = 0.0f;
+     srvs[0] = src->srv;
+     if (FAILED(hr = d2d_device_context_run_builtin_effect(context,
+-            context->device->builtin_effect_ps_blur, srvs, 1, tmp, NULL, &cb, sizeof(cb))))
++            context->device->builtin_effect_ps_blur, srvs, 1, tmp, NULL, NULL, NULL, NULL, &cb, sizeof(cb))))
+         goto done;
+ 
+     cb.direction[0] = 0.0f;
+     cb.direction[1] = 1.0f / (float)src->pixel_size.height;
+     srvs[0] = tmp->srv;
+     if (FAILED(hr = d2d_device_context_run_builtin_effect(context,
+-            context->device->builtin_effect_ps_blur, srvs, 1, dst, NULL, &cb, sizeof(cb))))
++            context->device->builtin_effect_ps_blur, srvs, 1, dst, NULL, NULL, NULL, NULL, &cb, sizeof(cb))))
+         goto done;
+ 
+     *out = dst;
+@@ -12299,7 +13037,7 @@
+     cb.color[3] = color->w;
+     srvs[0] = src->srv;
+     if (FAILED(hr = d2d_device_context_run_builtin_effect(context,
+-            context->device->builtin_effect_ps_shadow, srvs, 1, silhouette, NULL, &cb, sizeof(cb))))
++            context->device->builtin_effect_ps_shadow, srvs, 1, silhouette, NULL, NULL, NULL, NULL, &cb, sizeof(cb))))
+         goto done;
+ 
+     if (sigma > 0.0f)
+@@ -12345,7 +13083,7 @@
+ 
+     srvs[0] = src->srv;
+     if (FAILED(hr = d2d_device_context_run_builtin_effect(context,
+-            context->device->builtin_effect_ps_copy, srvs, 1, dst, NULL, NULL, 0)))
++            context->device->builtin_effect_ps_copy, srvs, 1, dst, NULL, NULL, NULL, NULL, NULL, 0)))
+     {
+         ID2D1Bitmap1_Release(&dst->ID2D1Bitmap1_iface);
+         return hr;
+@@ -12353,7 +13091,7 @@
+     srvs[0] = mask->srv;
+     if (FAILED(hr = d2d_device_context_run_builtin_effect(context,
+             context->device->builtin_effect_ps_alpha_mask, srvs, 1, dst,
+-            context->builtin_effect_mul_bs, NULL, 0)))
++            context->builtin_effect_mul_bs, NULL, NULL, NULL, NULL, 0)))
+     {
+         ID2D1Bitmap1_Release(&dst->ID2D1Bitmap1_iface);
+         return hr;
+@@ -12479,8 +13217,9 @@
+         struct d2d_bitmap **input_bitmaps, const D2D1_RECT_L *in_rects,
+         D2D1_INTERPOLATION_MODE interpolation_mode)
+ {
+-    ID3D11SamplerState *samplers[4] = {NULL}, **sampler_state;
+-    ID3D11ShaderResourceView *srvs[4] = {NULL}, *null_srvs[4] = {NULL};
++    ID3D11SamplerState *samplers[D2D_EFFECT_MAX_INPUTS] = {NULL}, **sampler_state;
++    ID3D11ShaderResourceView *srvs[D2D_EFFECT_MAX_INPUTS] = {NULL};
++    ID3D11ShaderResourceView *null_srvs[D2D_EFFECT_MAX_INPUTS] = {NULL};
+     ID3DDeviceContextState *prev_state = NULL;
+     ID3D11DeviceContext1 *d3d_context;
+     struct d2d_effect_vs_cb vs_cb;
+@@ -12500,6 +13239,8 @@
+ 
+     if (!target || !render_info || !(render_info->mask & D2D_RENDER_INFO_PIXEL_SHADER))
+         return E_NOTIMPL;
++    if (input_count > D2D_EFFECT_MAX_INPUTS)
++        input_count = D2D_EFFECT_MAX_INPUTS;
+     if (!d2d_device_get_indexed_object(&context->device->shaders, &render_info->pixel_shader, &unk))
+     {
+         WARN("Pixel shader %s was not loaded.\n", debugstr_guid(&render_info->pixel_shader));
+@@ -12548,7 +13289,7 @@
+         vs_cb.corners[i].z = (float)out_rect->left + x;
+         vs_cb.corners[i].w = (float)out_rect->top + y;
+     }
+-    for (i = 0; i < 4; ++i)
++    for (i = 0; i < D2D_EFFECT_MAX_INPUTS; ++i)
+     {
+         if (i < input_count && input_bitmaps[i])
+         {
+@@ -12600,15 +13341,26 @@
+ 
+     for (i = 0; i < input_count; ++i)
+     {
++        D2D1_INTERPOLATION_MODE filter_mode = interpolation_mode;
++
++        if (input_count > D2D_EFFECT_MAX_INPUTS)
++            input_count = D2D_EFFECT_MAX_INPUTS;
++        if (render_info->input_descriptions_mask & (1u << i))
++        {
++            if (render_info->input_descriptions[i].filter == D2D1_FILTER_MIN_MAG_MIP_POINT)
++                filter_mode = D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
++            else
++                filter_mode = D2D1_INTERPOLATION_MODE_LINEAR;
++        }
+         sampler_state = &context->sampler_states
+-                [interpolation_mode % D2D_SAMPLER_INTERPOLATION_MODE_COUNT]
++                [filter_mode % D2D_SAMPLER_INTERPOLATION_MODE_COUNT]
+                 [D2D1_EXTEND_MODE_CLAMP % D2D_SAMPLER_EXTEND_MODE_COUNT]
+                 [D2D1_EXTEND_MODE_CLAMP % D2D_SAMPLER_EXTEND_MODE_COUNT];
+         if (!*sampler_state)
+         {
+             D3D11_SAMPLER_DESC sampler_desc;
+ 
+-            sampler_desc.Filter = interpolation_mode == D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
++            sampler_desc.Filter = filter_mode == D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+                     ? D3D11_FILTER_MIN_MAG_MIP_POINT : D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+             sampler_desc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+             sampler_desc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+@@ -12803,12 +13555,13 @@
+     struct d2d_transform_node *node;
+     struct d2d_render_info *render_info;
+     ID2D1Transform *transform = NULL;
+-    ID2D1Image *input_images[4] = {NULL};
+-    ID2D1Bitmap *input_bmps[4] = {NULL};
+-    struct d2d_bitmap *input_bitmaps[4] = {NULL};
++    ID2D1Image *input_images[D2D_EFFECT_MAX_INPUTS] = {NULL};
++    ID2D1Bitmap *input_bmps[D2D_EFFECT_MAX_INPUTS] = {NULL};
++    struct d2d_bitmap *input_bitmaps[D2D_EFFECT_MAX_INPUTS] = {NULL};
+     struct d2d_bitmap *output_bitmap = NULL;
+-    D2D1_RECT_L input_rects[8], opaque_rects[8], in_rects[4], out_rect, out_opaque;
+-    D2D1_RECT_F in_rects_f[4], out_rect_f;
++    D2D1_RECT_L input_rects[D2D_EFFECT_MAX_INPUTS], opaque_rects[D2D_EFFECT_MAX_INPUTS];
++    D2D1_RECT_L in_rects[D2D_EFFECT_MAX_INPUTS], out_rect, out_opaque;
++    D2D1_RECT_F in_rects_f[D2D_EFFECT_MAX_INPUTS], out_rect_f;
+     D2D1_SIZE_U out_size;
+     unsigned int input_count, i;
+     HRESULT hr = E_NOTIMPL;
+@@ -12888,6 +13641,21 @@
+     {
+         hr = S_OK;
+         goto done;
++    }
++    if (d2d_rect_l_is_unbounded(&out_rect))
++    {
++        D2D1_RECT_L visible_rect;
++
++        if (d2d_device_context_get_visible_local_rect(context, &visible_rect))
++            out_rect = visible_rect;
++        else if (input_count && input_rects[0].right > input_rects[0].left
++                && input_rects[0].bottom > input_rects[0].top)
++            out_rect = input_rects[0];
++        else
++        {
++            hr = E_INVALIDARG;
++            goto done;
++        }
+     }
+     if ((INT64)out_rect.right - out_rect.left > 16384 || (INT64)out_rect.bottom - out_rect.top > 16384)
+     {
+@@ -13835,6 +14603,840 @@
+         ID2D1CommandList_Release(command_list);
+     }
+     return empty;
++}
++
++
++static BOOL d2d_rect_is_valid(const D2D1_RECT_F *rect)
++{
++    return isfinite(rect->left) && isfinite(rect->top) && isfinite(rect->right)
++            && isfinite(rect->bottom) && rect->right > rect->left
++            && rect->bottom > rect->top;
++}
++
++static HRESULT d2d_device_context_create_filter_target(struct d2d_device_context *context,
++        const D2D1_RECT_F *rect, struct d2d_bitmap **bitmap)
++{
++    D2D1_SIZE_U size;
++    float width, height;
++
++    *bitmap = NULL;
++    if (!d2d_rect_is_valid(rect))
++        return E_INVALIDARG;
++    width = ceilf(rect->right - rect->left);
++    height = ceilf(rect->bottom - rect->top);
++    if (width < 1.0f || height < 1.0f || width > 16384.0f || height > 16384.0f)
++        return E_INVALIDARG;
++    size.width = (UINT32)width;
++    size.height = (UINT32)height;
++    return d2d_device_context_create_effect_target(context, size, bitmap);
++}
++
++static void d2d_device_context_draw_filter_target(struct d2d_device_context *context,
++        struct d2d_bitmap *bitmap, const D2D1_RECT_F *out_rect,
++        const D2D1_POINT_2F *target_offset, const D2D1_RECT_F *image_rect,
++        D2D1_INTERPOLATION_MODE interpolation_mode, D2D1_COMPOSITE_MODE composite_mode)
++{
++    D2D1_POINT_2F offset;
++
++    offset.x = out_rect->left + (target_offset ? target_offset->x : 0.0f);
++    offset.y = out_rect->top + (target_offset ? target_offset->y : 0.0f);
++    d2d_device_context_draw_effect_bitmap(context,
++            (ID2D1Bitmap *)&bitmap->ID2D1Bitmap1_iface, 1.0f,
++            interpolation_mode, image_rect, &offset, composite_mode);
++}
++
++static HRESULT d2d_device_context_resolve_filter_input(struct d2d_device_context *context,
++        ID2D1DeviceContext6 *iface, ID2D1Image *image, D2D1_RECT_F *bounds,
++        ID2D1Bitmap **out_bitmap, struct d2d_bitmap **out_impl)
++{
++    float width, height;
++    HRESULT hr;
++
++    *out_bitmap = NULL;
++    *out_impl = NULL;
++    memset(bounds, 0, sizeof(*bounds));
++    if (!image)
++        return S_OK;
++    if (FAILED(hr = d2d_device_context_GetImageLocalBounds(iface, image, bounds)))
++        return hr;
++    if (!d2d_rect_is_valid(bounds))
++    {
++        memset(bounds, 0, sizeof(*bounds));
++        return S_OK;
++    }
++    width = ceilf(bounds->right - bounds->left);
++    height = ceilf(bounds->bottom - bounds->top);
++    if (width > 16384.0f || height > 16384.0f)
++        return E_INVALIDARG;
++    if (FAILED(hr = d2d_device_context_resolve_local_bitmap(context, iface, image,
++            bounds, out_bitmap)))
++        return hr;
++    *out_impl = unsafe_impl_from_ID2D1Bitmap(*out_bitmap);
++    return S_OK;
++}
++
++static HRESULT d2d_device_context_draw_builtin_color_filter(struct d2d_device_context *context,
++        ID2D1DeviceContext6 *iface, ID2D1Effect *effect, const CLSID *clsid,
++        const D2D1_POINT_2F *target_offset, const D2D1_RECT_F *image_rect,
++        D2D1_INTERPOLATION_MODE interpolation_mode, D2D1_COMPOSITE_MODE composite_mode)
++{
++    struct d2d_builtin_color_cb cb;
++    ID2D1Image *input = NULL;
++    ID2D1Bitmap *src_bitmap = NULL;
++    struct d2d_bitmap *src = NULL, *dst = NULL;
++    ID3D11ShaderResourceView *srvs[1];
++    D2D1_RECT_F in_bounds, out_rect;
++    HRESULT hr;
++
++    memset(&cb, 0, sizeof(cb));
++    if (IsEqualGUID(clsid, &d2d_clsid_tint))
++    {
++        D2D1_VECTOR_4F color = {1.0f, 1.0f, 1.0f, 1.0f};
++        BOOL clamp_output = FALSE;
++
++        ID2D1Effect_GetValue(effect, 0, D2D1_PROPERTY_TYPE_VECTOR4, (BYTE *)&color, sizeof(color));
++        ID2D1Effect_GetValue(effect, 1, D2D1_PROPERTY_TYPE_BOOL, (BYTE *)&clamp_output, sizeof(clamp_output));
++        memcpy(cb.p[0], &color, sizeof(color));
++        cb.flags = clamp_output ? 1u : 0u;
++        cb.mode = 0;
++    }
++    else if (IsEqualGUID(clsid, &d2d_clsid_sepia))
++    {
++        float intensity = 0.5f;
++        UINT32 alpha_mode = 0;
++
++        ID2D1Effect_GetValue(effect, 0, D2D1_PROPERTY_TYPE_FLOAT, (BYTE *)&intensity, sizeof(intensity));
++        ID2D1Effect_GetValue(effect, 1, D2D1_PROPERTY_TYPE_ENUM, (BYTE *)&alpha_mode, sizeof(alpha_mode));
++        cb.p[0][0] = intensity;
++        cb.alpha_mode = alpha_mode;
++        cb.mode = 1;
++    }
++    else if (IsEqualGUID(clsid, &d2d_clsid_invert))
++    {
++        cb.mode = 2;
++    }
++    else if (IsEqualGUID(clsid, &d2d_clsid_exposure))
++    {
++        float value = 0.0f;
++
++        ID2D1Effect_GetValue(effect, 0, D2D1_PROPERTY_TYPE_FLOAT, (BYTE *)&value, sizeof(value));
++        cb.p[0][0] = value;
++        cb.mode = 3;
++    }
++    else if (IsEqualGUID(clsid, &CLSID_D2D1GammaTransfer))
++    {
++        unsigned int c;
++
++        for (c = 0; c < 4; ++c)
++        {
++            float amplitude = 1.0f, exponent = 1.0f, offset = 0.0f;
++            BOOL disable = FALSE;
++            UINT32 index = c * 4;
++
++            ID2D1Effect_GetValue(effect, index, D2D1_PROPERTY_TYPE_FLOAT, (BYTE *)&amplitude, sizeof(amplitude));
++            ID2D1Effect_GetValue(effect, index + 1, D2D1_PROPERTY_TYPE_FLOAT, (BYTE *)&exponent, sizeof(exponent));
++            ID2D1Effect_GetValue(effect, index + 2, D2D1_PROPERTY_TYPE_FLOAT, (BYTE *)&offset, sizeof(offset));
++            ID2D1Effect_GetValue(effect, index + 3, D2D1_PROPERTY_TYPE_BOOL, (BYTE *)&disable, sizeof(disable));
++            cb.p[c][0] = amplitude;
++            cb.p[c][1] = exponent;
++            cb.p[c][2] = offset;
++            cb.p[c][3] = disable ? 1.0f : 0.0f;
++        }
++        {
++            BOOL clamp_output = FALSE;
++            ID2D1Effect_GetValue(effect, 16, D2D1_PROPERTY_TYPE_BOOL, (BYTE *)&clamp_output, sizeof(clamp_output));
++            cb.flags = clamp_output ? 1u : 0u;
++        }
++        cb.mode = 4;
++    }
++    else if (IsEqualGUID(clsid, &CLSID_D2D1LinearTransfer))
++    {
++        unsigned int c;
++        BOOL clamp_output = FALSE;
++
++        for (c = 0; c < 4; ++c)
++        {
++            float intercept = 0.0f, slope = 1.0f;
++            BOOL disable = FALSE;
++            UINT32 index = c * 3;
++
++            ID2D1Effect_GetValue(effect, index, D2D1_PROPERTY_TYPE_FLOAT, (BYTE *)&intercept, sizeof(intercept));
++            ID2D1Effect_GetValue(effect, index + 1, D2D1_PROPERTY_TYPE_FLOAT, (BYTE *)&slope, sizeof(slope));
++            ID2D1Effect_GetValue(effect, index + 2, D2D1_PROPERTY_TYPE_BOOL, (BYTE *)&disable, sizeof(disable));
++            cb.p[c][0] = intercept;
++            cb.p[c][1] = slope;
++            cb.p[c][2] = disable ? 1.0f : 0.0f;
++        }
++        ID2D1Effect_GetValue(effect, 12, D2D1_PROPERTY_TYPE_BOOL, (BYTE *)&clamp_output, sizeof(clamp_output));
++        cb.flags = clamp_output ? 1u : 0u;
++        cb.mode = 5;
++    }
++    else if (IsEqualGUID(clsid, &CLSID_D2D1ColorMatrix))
++    {
++        D2D1_MATRIX_5X4_F matrix;
++        UINT32 alpha_mode = 1;
++        BOOL clamp_output = FALSE;
++
++        memset(&matrix, 0, sizeof(matrix));
++        ID2D1Effect_GetValue(effect, 0, D2D1_PROPERTY_TYPE_MATRIX_5X4, (BYTE *)&matrix, sizeof(matrix));
++        ID2D1Effect_GetValue(effect, 1, D2D1_PROPERTY_TYPE_ENUM, (BYTE *)&alpha_mode, sizeof(alpha_mode));
++        ID2D1Effect_GetValue(effect, 2, D2D1_PROPERTY_TYPE_BOOL, (BYTE *)&clamp_output, sizeof(clamp_output));
++        memcpy(cb.matrix, &matrix, sizeof(matrix));
++        cb.alpha_mode = alpha_mode;
++        cb.flags = clamp_output ? 1u : 0u;
++        cb.mode = 6;
++    }
++    else if (IsEqualGUID(clsid, &d2d_clsid_posterize))
++    {
++        UINT32 r = 4, g = 4, b = 4;
++
++        ID2D1Effect_GetValue(effect, 0, D2D1_PROPERTY_TYPE_UINT32, (BYTE *)&r, sizeof(r));
++        ID2D1Effect_GetValue(effect, 1, D2D1_PROPERTY_TYPE_UINT32, (BYTE *)&g, sizeof(g));
++        ID2D1Effect_GetValue(effect, 2, D2D1_PROPERTY_TYPE_UINT32, (BYTE *)&b, sizeof(b));
++        cb.p[0][0] = (float)r;
++        cb.p[0][1] = (float)g;
++        cb.p[0][2] = (float)b;
++        cb.mode = 7;
++    }
++    else if (IsEqualGUID(clsid, &d2d_clsid_highlights_shadows))
++    {
++        float highlights = 0.0f, shadows = 0.0f, clarity = 0.0f;
++        UINT32 input_gamma = 0;
++
++        ID2D1Effect_GetValue(effect, 0, D2D1_PROPERTY_TYPE_FLOAT, (BYTE *)&highlights, sizeof(highlights));
++        ID2D1Effect_GetValue(effect, 1, D2D1_PROPERTY_TYPE_FLOAT, (BYTE *)&shadows, sizeof(shadows));
++        ID2D1Effect_GetValue(effect, 2, D2D1_PROPERTY_TYPE_FLOAT, (BYTE *)&clarity, sizeof(clarity));
++        ID2D1Effect_GetValue(effect, 3, D2D1_PROPERTY_TYPE_ENUM, (BYTE *)&input_gamma, sizeof(input_gamma));
++        cb.p[0][0] = highlights;
++        cb.p[0][1] = shadows;
++        cb.p[0][2] = clarity;
++        cb.alpha_mode = input_gamma;
++        cb.mode = 8;
++    }
++    else if (IsEqualGUID(clsid, &d2d_clsid_chroma_key))
++    {
++        D2D1_VECTOR_3F color = {0.0f, 1.0f, 0.0f};
++        float tolerance = 0.1f;
++        BOOL invert_alpha = FALSE, feather = FALSE;
++
++        ID2D1Effect_GetValue(effect, 0, D2D1_PROPERTY_TYPE_VECTOR3, (BYTE *)&color, sizeof(color));
++        ID2D1Effect_GetValue(effect, 1, D2D1_PROPERTY_TYPE_FLOAT, (BYTE *)&tolerance, sizeof(tolerance));
++        ID2D1Effect_GetValue(effect, 2, D2D1_PROPERTY_TYPE_BOOL, (BYTE *)&invert_alpha, sizeof(invert_alpha));
++        ID2D1Effect_GetValue(effect, 3, D2D1_PROPERTY_TYPE_BOOL, (BYTE *)&feather, sizeof(feather));
++        cb.p[0][0] = color.x;
++        cb.p[0][1] = color.y;
++        cb.p[0][2] = color.z;
++        cb.p[0][3] = tolerance;
++        cb.flags = (invert_alpha ? 1u : 0u) | (feather ? 2u : 0u);
++        cb.mode = 9;
++    }
++    else
++    {
++        return E_NOTIMPL;
++    }
++
++    ID2D1Effect_GetInput(effect, 0, &input);
++    if (FAILED(hr = d2d_device_context_resolve_filter_input(context, iface, input,
++            &in_bounds, &src_bitmap, &src)))
++        goto done;
++    if (!src)
++    {
++        hr = S_OK;
++        goto done;
++    }
++    if (FAILED(hr = d2d_device_context_ensure_builtin_effect_resources(context)))
++        goto done;
++    out_rect = in_bounds;
++    if (FAILED(hr = d2d_device_context_create_filter_target(context, &out_rect, &dst)))
++        goto done;
++    srvs[0] = src->srv;
++    hr = d2d_device_context_run_builtin_effect(context,
++            context->device->builtin_effect_ps_color, srvs, 1, dst, NULL,
++            context->builtin_effect_sampler, &out_rect, &in_bounds, &cb, sizeof(cb));
++    if (SUCCEEDED(hr))
++        d2d_device_context_draw_filter_target(context, dst, &out_rect, target_offset,
++                image_rect, interpolation_mode, composite_mode);
++
++done:
++    if (dst)
++        ID2D1Bitmap1_Release(&dst->ID2D1Bitmap1_iface);
++    if (src_bitmap)
++        ID2D1Bitmap_Release(src_bitmap);
++    if (input)
++        ID2D1Image_Release(input);
++    return hr;
++}
++
++static HRESULT d2d_device_context_draw_builtin_spatial_filter(struct d2d_device_context *context,
++        ID2D1DeviceContext6 *iface, ID2D1Effect *effect, const CLSID *clsid,
++        const D2D1_POINT_2F *target_offset, const D2D1_RECT_F *image_rect,
++        D2D1_INTERPOLATION_MODE interpolation_mode, D2D1_COMPOSITE_MODE composite_mode)
++{
++    struct d2d_builtin_spatial_cb spatial_cb;
++    struct d2d_builtin_dirblur_cb dir_cb;
++    const void *cb_data;
++    unsigned int cb_size;
++    ID2D1Image *input = NULL;
++    ID2D1Bitmap *src_bitmap = NULL;
++    struct d2d_bitmap *src = NULL, *dst = NULL;
++    ID3D11ShaderResourceView *srvs[1];
++    ID3D11PixelShader *ps;
++    ID3D11SamplerState *sampler;
++    D2D1_RECT_F in_bounds, out_rect;
++    float sigma = 0.0f, angle = 0.0f;
++    HRESULT hr;
++
++    memset(&spatial_cb, 0, sizeof(spatial_cb));
++    memset(&dir_cb, 0, sizeof(dir_cb));
++    ps = NULL;
++    sampler = NULL;
++    cb_data = &spatial_cb;
++    cb_size = sizeof(spatial_cb);
++
++    if (IsEqualGUID(clsid, &d2d_clsid_sharpen))
++    {
++        float sharpness = 0.0f, threshold = 0.0f;
++
++        ID2D1Effect_GetValue(effect, 0, D2D1_PROPERTY_TYPE_FLOAT, (BYTE *)&sharpness, sizeof(sharpness));
++        ID2D1Effect_GetValue(effect, 1, D2D1_PROPERTY_TYPE_FLOAT, (BYTE *)&threshold, sizeof(threshold));
++        spatial_cb.params[0] = sharpness;
++        spatial_cb.params[1] = threshold;
++        spatial_cb.mode = 0;
++    }
++    else if (IsEqualGUID(clsid, &CLSID_D2D1Morphology))
++    {
++        UINT32 mode = 0, width = 1, height = 1;
++
++        ID2D1Effect_GetValue(effect, 0, D2D1_PROPERTY_TYPE_ENUM, (BYTE *)&mode, sizeof(mode));
++        ID2D1Effect_GetValue(effect, 1, D2D1_PROPERTY_TYPE_UINT32, (BYTE *)&width, sizeof(width));
++        ID2D1Effect_GetValue(effect, 2, D2D1_PROPERTY_TYPE_UINT32, (BYTE *)&height, sizeof(height));
++        if (width < 1) width = 1;
++        if (height < 1) height = 1;
++        if (width > 100) width = 100;
++        if (height > 100) height = 100;
++        spatial_cb.params[2] = (float)width;
++        spatial_cb.params[3] = (float)height;
++        spatial_cb.mode = mode == 1 ? 1 : 2;
++    }
++    else if (IsEqualGUID(clsid, &CLSID_D2D1DirectionalBlur))
++    {
++        UINT32 border = 0;
++        float radius;
++        unsigned int taps, k;
++        float sum = 0.0f;
++
++        ID2D1Effect_GetValue(effect, 0, D2D1_PROPERTY_TYPE_FLOAT, (BYTE *)&sigma, sizeof(sigma));
++        ID2D1Effect_GetValue(effect, 1, D2D1_PROPERTY_TYPE_FLOAT, (BYTE *)&angle, sizeof(angle));
++        ID2D1Effect_GetValue(effect, 3, D2D1_PROPERTY_TYPE_ENUM, (BYTE *)&border, sizeof(border));
++        if (!(sigma > 0.0f) || !isfinite(sigma))
++            return E_NOTIMPL;
++        if (sigma > 250.0f) sigma = 250.0f;
++        radius = ceilf(3.0f * sigma);
++        taps = (unsigned int)min(radius * 2.0f + 1.0f, (float)D2D_BUILTIN_DIRBLUR_MAX_TAPS);
++        if (taps < 1) taps = 1;
++        dir_cb.params[2] = radius;
++        dir_cb.params[3] = (float)taps;
++        dir_cb.params2[0] = border == 1 ? 1.0f : 0.0f;
++        dir_cb.params2[1] = sigma;
++        for (k = 0; k < taps; ++k)
++        {
++            float pos = taps <= 1 ? 0.0f
++                    : ((float)k / (float)(taps - 1) * 2.0f - 1.0f) * radius;
++            float w = expf(-0.5f * pos * pos / (sigma * sigma));
++            dir_cb.weights[k] = w;
++            sum += w;
++        }
++        if (sum > 0.0f)
++        {
++            for (k = 0; k < taps; ++k)
++                dir_cb.weights[k] /= sum;
++        }
++        cb_data = &dir_cb;
++        cb_size = sizeof(dir_cb);
++    }
++    else
++    {
++        return E_NOTIMPL;
++    }
++
++    ID2D1Effect_GetInput(effect, 0, &input);
++    if (FAILED(hr = d2d_device_context_resolve_filter_input(context, iface, input,
++            &in_bounds, &src_bitmap, &src)))
++        goto done;
++    if (!src)
++    {
++        hr = S_OK;
++        goto done;
++    }
++    if (FAILED(hr = d2d_device_context_ensure_builtin_effect_resources(context)))
++        goto done;
++    if (IsEqualGUID(clsid, &CLSID_D2D1DirectionalBlur))
++    {
++        ps = context->device->builtin_effect_ps_dirblur;
++        sampler = context->builtin_effect_sampler_linear;
++    }
++    else
++    {
++        ps = context->device->builtin_effect_ps_spatial;
++        sampler = context->builtin_effect_sampler;
++    }
++
++    out_rect = in_bounds;
++    if (IsEqualGUID(clsid, &CLSID_D2D1Morphology))
++    {
++        float w = spatial_cb.params[2], h = spatial_cb.params[3];
++
++        if (spatial_cb.mode == 1)
++        {
++            out_rect.left -= w;
++            out_rect.top -= h;
++            out_rect.right += w;
++            out_rect.bottom += h;
++        }
++        else
++        {
++            out_rect.left += w;
++            out_rect.top += h;
++            out_rect.right -= w;
++            out_rect.bottom -= h;
++            if (!d2d_rect_is_valid(&out_rect))
++            {
++                hr = S_OK;
++                goto done;
++            }
++        }
++    }
++    else if (IsEqualGUID(clsid, &CLSID_D2D1DirectionalBlur))
++    {
++        float in_width, in_height;
++        float a, dirx, diry;
++
++        ID2D1Effect_GetValue(effect, 0, D2D1_PROPERTY_TYPE_FLOAT, (BYTE *)&sigma, sizeof(sigma));
++        ID2D1Effect_GetValue(effect, 1, D2D1_PROPERTY_TYPE_FLOAT, (BYTE *)&angle, sizeof(angle));
++        if (sigma > 250.0f) sigma = 250.0f;
++        a = angle * 3.14159265358979323846f / 180.0f;
++        dirx = cosf(a);
++        diry = sinf(a);
++        in_width = in_bounds.right - in_bounds.left;
++        in_height = in_bounds.bottom - in_bounds.top;
++        if (!(in_width > 0.0f) || !(in_height > 0.0f))
++        {
++            hr = E_INVALIDARG;
++            goto done;
++        }
++        dir_cb.params[0] = dirx / in_width;
++        dir_cb.params[1] = diry / in_height;
++        if (dir_cb.params2[0] < 0.5f)
++        {
++            float mx = ceilf(dir_cb.params[2] * fabsf(dirx));
++            float my = ceilf(dir_cb.params[2] * fabsf(diry));
++
++            out_rect.left -= mx;
++            out_rect.top -= my;
++            out_rect.right += mx;
++            out_rect.bottom += my;
++        }
++    }
++    if (FAILED(hr = d2d_device_context_create_filter_target(context, &out_rect, &dst)))
++        goto done;
++
++    srvs[0] = src->srv;
++    hr = d2d_device_context_run_builtin_effect(context, ps, srvs, 1, dst, NULL,
++            sampler, &out_rect, &in_bounds, cb_data, cb_size);
++    if (SUCCEEDED(hr))
++        d2d_device_context_draw_filter_target(context, dst, &out_rect, target_offset,
++                image_rect, interpolation_mode, composite_mode);
++
++done:
++    if (dst)
++        ID2D1Bitmap1_Release(&dst->ID2D1Bitmap1_iface);
++    if (src_bitmap)
++        ID2D1Bitmap_Release(src_bitmap);
++    if (input)
++        ID2D1Image_Release(input);
++    return hr;
++}
++
++static HRESULT d2d_device_context_draw_builtin_tile(struct d2d_device_context *context,
++        ID2D1DeviceContext6 *iface, ID2D1Effect *effect,
++        const D2D1_POINT_2F *target_offset, const D2D1_RECT_F *image_rect,
++        D2D1_INTERPOLATION_MODE interpolation_mode, D2D1_COMPOSITE_MODE composite_mode)
++{
++    struct d2d_builtin_tile_cb cb;
++    ID2D1Image *input = NULL;
++    ID2D1Bitmap *src_bitmap = NULL;
++    struct d2d_bitmap *src = NULL, *dst = NULL;
++    ID3D11ShaderResourceView *srvs[1];
++    D2D1_RECT_F in_bounds, out_rect;
++    D2D1_VECTOR_4F tile_rect = {0.0f, 0.0f, 100.0f, 100.0f};
++    HRESULT hr;
++
++    memset(&cb, 0, sizeof(cb));
++    ID2D1Effect_GetInput(effect, 0, &input);
++    if (FAILED(hr = d2d_device_context_resolve_filter_input(context, iface, input,
++            &in_bounds, &src_bitmap, &src)))
++        goto done;
++    if (!src)
++    {
++        hr = S_OK;
++        goto done;
++    }
++    ID2D1Effect_GetValue(effect, 0, D2D1_PROPERTY_TYPE_VECTOR4, (BYTE *)&tile_rect, sizeof(tile_rect));
++    if (!isfinite(tile_rect.x) || !isfinite(tile_rect.y) || !isfinite(tile_rect.z)
++            || !isfinite(tile_rect.w) || tile_rect.z <= tile_rect.x
++            || tile_rect.w <= tile_rect.y)
++        tile_rect = (D2D1_VECTOR_4F){in_bounds.left, in_bounds.top,
++                in_bounds.right, in_bounds.bottom};
++
++    memset(&out_rect, 0, sizeof(out_rect));
++    if (context->target.type == D2D_TARGET_BITMAP && context->pixel_size.width
++            && context->pixel_size.height)
++    {
++        D2D1_MATRIX_3X2_F inv;
++        D2D1_POINT_2F p;
++        float xs[4] = {0.0f, (float)context->pixel_size.width,
++                (float)context->pixel_size.width, 0.0f};
++        float ys[4] = {0.0f, 0.0f, (float)context->pixel_size.height,
++                (float)context->pixel_size.height};
++        float min_x = FLT_MAX, min_y = FLT_MAX, max_x = -FLT_MAX, max_y = -FLT_MAX;
++        unsigned int i;
++
++        if (d2d_matrix_invert(&inv, &context->drawing_state.transform))
++        {
++            for (i = 0; i < 4; ++i)
++            {
++                d2d_point_transform(&p, &inv, xs[i], ys[i]);
++                if (p.x < min_x) min_x = p.x;
++                if (p.x > max_x) max_x = p.x;
++                if (p.y < min_y) min_y = p.y;
++                if (p.y > max_y) max_y = p.y;
++            }
++            if (isfinite(min_x) && isfinite(min_y) && isfinite(max_x) && isfinite(max_y))
++                out_rect = (D2D1_RECT_F){floorf(min_x) - 2.0f, floorf(min_y) - 2.0f,
++                        ceilf(max_x) + 2.0f, ceilf(max_y) + 2.0f};
++        }
++    }
++    if (!d2d_rect_is_valid(&out_rect))
++    {
++        out_rect = in_bounds;
++        hr = S_OK;
++        goto done;
++    }
++    if (out_rect.left < -16384.0f) out_rect.left = -16384.0f;
++    if (out_rect.top < -16384.0f) out_rect.top = -16384.0f;
++    if (out_rect.right > 16384.0f) out_rect.right = 16384.0f;
++    if (out_rect.bottom > 16384.0f) out_rect.bottom = 16384.0f;
++    if (!d2d_rect_is_valid(&out_rect))
++    {
++        hr = S_OK;
++        goto done;
++    }
++
++    if (FAILED(hr = d2d_device_context_ensure_builtin_effect_resources(context)))
++        goto done;
++    if (FAILED(hr = d2d_device_context_create_filter_target(context, &out_rect, &dst)))
++        goto done;
++    cb.tile_rect[0] = tile_rect.x;
++    cb.tile_rect[1] = tile_rect.y;
++    cb.tile_rect[2] = tile_rect.z - tile_rect.x;
++    cb.tile_rect[3] = tile_rect.w - tile_rect.y;
++    cb.in_rect[0] = in_bounds.left;
++    cb.in_rect[1] = in_bounds.top;
++    cb.in_rect[2] = in_bounds.right - in_bounds.left;
++    cb.in_rect[3] = in_bounds.bottom - in_bounds.top;
++    srvs[0] = src->srv;
++    hr = d2d_device_context_run_builtin_effect(context,
++            context->device->builtin_effect_ps_tile, srvs, 1, dst, NULL,
++            context->builtin_effect_sampler_linear, &out_rect, &in_bounds,
++            &cb, sizeof(cb));
++    if (SUCCEEDED(hr))
++        d2d_device_context_draw_filter_target(context, dst, &out_rect, target_offset,
++                image_rect, interpolation_mode, composite_mode);
++
++done:
++    if (dst)
++        ID2D1Bitmap1_Release(&dst->ID2D1Bitmap1_iface);
++    if (src_bitmap)
++        ID2D1Bitmap_Release(src_bitmap);
++    if (input)
++        ID2D1Image_Release(input);
++    return hr;
++}
++
++static HRESULT d2d_device_context_draw_builtin_blend(struct d2d_device_context *context,
++        ID2D1DeviceContext6 *iface, ID2D1Effect *effect,
++        const D2D1_POINT_2F *target_offset, const D2D1_RECT_F *image_rect,
++        D2D1_INTERPOLATION_MODE interpolation_mode, D2D1_COMPOSITE_MODE composite_mode)
++{
++    struct d2d_builtin_mode_cb cb;
++    ID2D1Image *input0 = NULL, *input1 = NULL;
++    ID2D1Bitmap *bitmap0 = NULL, *bitmap1 = NULL;
++    struct d2d_bitmap *src0 = NULL, *src1 = NULL, *dst = NULL;
++    ID3D11ShaderResourceView *srvs[2];
++    D2D1_RECT_F bounds0, bounds1, out_rect, in_rects[2];
++    UINT32 mode = 0;
++    HRESULT hr;
++
++    memset(&cb, 0, sizeof(cb));
++    ID2D1Effect_GetInput(effect, 0, &input0);
++    ID2D1Effect_GetInput(effect, 1, &input1);
++    if (FAILED(hr = d2d_device_context_resolve_filter_input(context, iface, input0,
++            &bounds0, &bitmap0, &src0)))
++        goto done;
++    if (FAILED(hr = d2d_device_context_resolve_filter_input(context, iface, input1,
++            &bounds1, &bitmap1, &src1)))
++        goto done;
++    if (!src0 || !src1)
++    {
++        hr = E_NOTIMPL;
++        goto done;
++    }
++    out_rect.left = min(bounds0.left, bounds1.left);
++    out_rect.top = min(bounds0.top, bounds1.top);
++    out_rect.right = max(bounds0.right, bounds1.right);
++    out_rect.bottom = max(bounds0.bottom, bounds1.bottom);
++    if (!d2d_rect_is_valid(&out_rect))
++    {
++        hr = S_OK;
++        goto done;
++    }
++    if (FAILED(hr = d2d_device_context_ensure_builtin_effect_resources(context)))
++        goto done;
++    if (FAILED(hr = d2d_device_context_create_filter_target(context, &out_rect, &dst)))
++        goto done;
++    ID2D1Effect_GetValue(effect, 0, D2D1_PROPERTY_TYPE_ENUM, (BYTE *)&mode, sizeof(mode));
++    cb.mode = mode;
++    srvs[0] = src0->srv;
++    srvs[1] = src1->srv;
++    in_rects[0] = bounds0;
++    in_rects[1] = bounds1;
++    hr = d2d_device_context_run_builtin_effect(context,
++            context->device->builtin_effect_ps_blend, srvs, 2, dst, NULL,
++            context->builtin_effect_sampler, &out_rect, in_rects, &cb, sizeof(cb));
++    if (SUCCEEDED(hr))
++        d2d_device_context_draw_filter_target(context, dst, &out_rect, target_offset,
++                image_rect, interpolation_mode, composite_mode);
++
++done:
++    if (dst)
++        ID2D1Bitmap1_Release(&dst->ID2D1Bitmap1_iface);
++    if (bitmap1)
++        ID2D1Bitmap_Release(bitmap1);
++    if (bitmap0)
++        ID2D1Bitmap_Release(bitmap0);
++    if (input1)
++        ID2D1Image_Release(input1);
++    if (input0)
++        ID2D1Image_Release(input0);
++    return hr;
++}
++
++static HRESULT d2d_device_context_draw_builtin_composite_shader(struct d2d_device_context *context,
++        ID2D1DeviceContext6 *iface, ID2D1Effect *effect, D2D1_COMPOSITE_MODE composite_mode,
++        const D2D1_POINT_2F *target_offset, const D2D1_RECT_F *image_rect,
++        D2D1_INTERPOLATION_MODE interpolation_mode, D2D1_COMPOSITE_MODE draw_composite_mode)
++{
++    struct d2d_builtin_mode_cb cb;
++    ID2D1Image *input0 = NULL, *input1 = NULL;
++    ID2D1Bitmap *bitmap0 = NULL, *bitmap1 = NULL;
++    struct d2d_bitmap *src0 = NULL, *src1 = NULL, *dst = NULL;
++    ID3D11ShaderResourceView *srvs[2];
++    D2D1_RECT_F bounds0, bounds1, out_rect, in_rects[2];
++    HRESULT hr;
++
++    memset(&cb, 0, sizeof(cb));
++    switch (composite_mode)
++    {
++        case D2D1_COMPOSITE_MODE_SOURCE_IN: cb.mode = 0; break;
++        case D2D1_COMPOSITE_MODE_DESTINATION_IN: cb.mode = 1; break;
++        case D2D1_COMPOSITE_MODE_SOURCE_ATOP: cb.mode = 2; break;
++        case D2D1_COMPOSITE_MODE_DESTINATION_ATOP: cb.mode = 3; break;
++        case D2D1_COMPOSITE_MODE_XOR: cb.mode = 4; break;
++        case D2D1_COMPOSITE_MODE_MASK_INVERT: cb.mode = 5; break;
++        default: return E_NOTIMPL;
++    }
++    ID2D1Effect_GetInput(effect, 0, &input0);
++    ID2D1Effect_GetInput(effect, 1, &input1);
++    if (FAILED(hr = d2d_device_context_resolve_filter_input(context, iface, input0,
++            &bounds0, &bitmap0, &src0)))
++        goto done;
++    if (FAILED(hr = d2d_device_context_resolve_filter_input(context, iface, input1,
++            &bounds1, &bitmap1, &src1)))
++        goto done;
++    if (!src0 && !src1)
++    {
++        hr = E_NOTIMPL;
++        goto done;
++    }
++    if (src0 && src1)
++    {
++        out_rect.left = min(bounds0.left, bounds1.left);
++        out_rect.top = min(bounds0.top, bounds1.top);
++        out_rect.right = max(bounds0.right, bounds1.right);
++        out_rect.bottom = max(bounds0.bottom, bounds1.bottom);
++    }
++    else
++        out_rect = src0 ? bounds0 : bounds1;
++    if (!d2d_rect_is_valid(&out_rect))
++    {
++        hr = S_OK;
++        goto done;
++    }
++    if (FAILED(hr = d2d_device_context_ensure_builtin_effect_resources(context)))
++        goto done;
++    if (FAILED(hr = d2d_device_context_create_filter_target(context, &out_rect, &dst)))
++        goto done;
++
++    /* Resolve both composites onto a common local grid covering the union. */
++    if (bitmap0)
++    {
++        ID2D1Bitmap_Release(bitmap0);
++        bitmap0 = NULL;
++        src0 = NULL;
++    }
++    if (bitmap1)
++    {
++        ID2D1Bitmap_Release(bitmap1);
++        bitmap1 = NULL;
++        src1 = NULL;
++    }
++    if (input0 && FAILED(hr = d2d_device_context_resolve_local_bitmap(context, iface, input0,
++            &out_rect, &bitmap0)))
++        goto done;
++    if (input1 && FAILED(hr = d2d_device_context_resolve_local_bitmap(context, iface, input1,
++            &out_rect, &bitmap1)))
++        goto done;
++    if (bitmap0) src0 = unsafe_impl_from_ID2D1Bitmap(bitmap0);
++    if (bitmap1) src1 = unsafe_impl_from_ID2D1Bitmap(bitmap1);
++
++    /* A missing input is transparent black; bind a zero-filled 1x1 texture
++     * would be ideal, but a second copy of the other input with an empty
++     * source rect is not generally available. Fall back to available input. */
++    if (!src0 || !src1)
++    {
++        hr = E_NOTIMPL;
++        goto done;
++    }
++    srvs[0] = src0->srv;
++    srvs[1] = src1->srv;
++    in_rects[0] = out_rect;
++    in_rects[1] = out_rect;
++    hr = d2d_device_context_run_builtin_effect(context,
++            context->device->builtin_effect_ps_composite, srvs, 2, dst, NULL,
++            context->builtin_effect_sampler, &out_rect, in_rects, &cb, sizeof(cb));
++    if (SUCCEEDED(hr))
++        d2d_device_context_draw_filter_target(context, dst, &out_rect, target_offset,
++                image_rect, interpolation_mode, draw_composite_mode);
++
++done:
++    if (dst)
++        ID2D1Bitmap1_Release(&dst->ID2D1Bitmap1_iface);
++    if (bitmap1)
++        ID2D1Bitmap_Release(bitmap1);
++    if (bitmap0)
++        ID2D1Bitmap_Release(bitmap0);
++    if (input1)
++        ID2D1Image_Release(input1);
++    if (input0)
++        ID2D1Image_Release(input0);
++    return hr;
++}
++
++void d2d_device_context_blend_image_impl(ID2D1DeviceContext6 *iface, ID2D1Image *image,
++        D2D1_BLEND_MODE blend_mode, const D2D1_POINT_2F *target_offset,
++        const D2D1_RECT_F *image_rect, D2D1_INTERPOLATION_MODE interpolation_mode)
++{
++    struct d2d_device_context *context = impl_from_ID2D1DeviceContext(iface);
++    struct d2d_bitmap *target, *src_temp = NULL, *out_temp = NULL, *bg_temp = NULL, *prev_target;
++    D2D1_SIZE_U prev_pixel_size;
++    D2D1_PIXEL_FORMAT prev_format;
++    D2D1_RECT_F full_rect, in_rects[2];
++    struct d2d_builtin_mode_cb cb;
++    ID3D11ShaderResourceView *srvs[2];
++    ID3D11DeviceContext *d3d_context;
++    static const float transparent[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++    HRESULT hr;
++
++    if (!image)
++        return;
++    d2d_device_context_flush_batches(context);
++    if (context->target.type == D2D_TARGET_COMMAND_LIST)
++    {
++        d2d_command_list_blend_image(context->target.command_list, image, blend_mode,
++                target_offset, image_rect, interpolation_mode);
++        return;
++    }
++    if (context->target.type != D2D_TARGET_BITMAP || !context->target.bitmap
++            || !context->pixel_size.width || !context->pixel_size.height)
++    {
++        ID2D1DeviceContext_DrawImage((ID2D1DeviceContext *)iface, image, target_offset,
++                image_rect, interpolation_mode, D2D1_COMPOSITE_MODE_SOURCE_OVER);
++        return;
++    }
++    if (blend_mode > D2D1_BLEND_MODE_DIVISION)
++    {
++        ID2D1DeviceContext_DrawImage((ID2D1DeviceContext *)iface, image, target_offset,
++                image_rect, interpolation_mode, D2D1_COMPOSITE_MODE_SOURCE_OVER);
++        return;
++    }
++    target = context->target.bitmap;
++    if (FAILED(hr = d2d_device_context_ensure_builtin_effect_resources(context)))
++        return;
++    if (FAILED(hr = d2d_device_context_create_effect_target(context, target->pixel_size, &src_temp))
++            || !src_temp)
++        goto done;
++    if (FAILED(hr = d2d_device_context_create_effect_target(context, target->pixel_size, &out_temp))
++            || !out_temp)
++        goto done;
++    if (FAILED(hr = d2d_device_context_create_effect_target(context, target->pixel_size, &bg_temp))
++            || !bg_temp)
++        goto done;
++
++    ID3D11Device1_GetImmediateContext(context->d3d_device, &d3d_context);
++    ID3D11DeviceContext_CopyResource(d3d_context, bg_temp->resource, target->resource);
++    ID3D11DeviceContext_ClearRenderTargetView(d3d_context, src_temp->rtv, transparent);
++    ID3D11DeviceContext_Release(d3d_context);
++
++    prev_target = context->target.bitmap;
++    prev_pixel_size = context->pixel_size;
++    prev_format = context->desc.pixelFormat;
++    context->target.bitmap = src_temp;
++    context->pixel_size = src_temp->pixel_size;
++    context->desc.pixelFormat = src_temp->format;
++    ID2D1DeviceContext_DrawImage((ID2D1DeviceContext *)iface, image, target_offset, image_rect,
++            interpolation_mode, D2D1_COMPOSITE_MODE_SOURCE_OVER);
++    d2d_device_context_flush_batches(context);
++    context->target.bitmap = prev_target;
++    context->pixel_size = prev_pixel_size;
++    context->desc.pixelFormat = prev_format;
++
++    memset(&cb, 0, sizeof(cb));
++    cb.mode = (UINT32)blend_mode;
++    full_rect.left = 0.0f;
++    full_rect.top = 0.0f;
++    full_rect.right = (float)target->pixel_size.width;
++    full_rect.bottom = (float)target->pixel_size.height;
++    in_rects[0] = full_rect;
++    in_rects[1] = full_rect;
++    srvs[0] = bg_temp->srv;
++    srvs[1] = src_temp->srv;
++    hr = d2d_device_context_run_builtin_effect(context,
++            context->device->builtin_effect_ps_blend, srvs, 2, out_temp, NULL,
++            context->builtin_effect_sampler, &full_rect, in_rects, &cb, sizeof(cb));
++    if (SUCCEEDED(hr))
++    {
++        ID3D11Device1_GetImmediateContext(context->d3d_device, &d3d_context);
++        ID3D11DeviceContext_CopyResource(d3d_context, target->resource, out_temp->resource);
++        ID3D11DeviceContext_Release(d3d_context);
++    }
++
++done:
++    if (bg_temp)
++        ID2D1Bitmap1_Release(&bg_temp->ID2D1Bitmap1_iface);
++    if (out_temp)
++        ID2D1Bitmap1_Release(&out_temp->ID2D1Bitmap1_iface);
++    if (src_temp)
++        ID2D1Bitmap1_Release(&src_temp->ID2D1Bitmap1_iface);
+ }
+ 
+ static void STDMETHODCALLTYPE d2d_device_context_DrawImage(ID2D1DeviceContext6 *iface, ID2D1Image *image,
+@@ -14043,6 +15645,17 @@
+                             D2D1_PROPERTY_TYPE_MATRIX_5X4, (BYTE *)&matrix, sizeof(matrix))))
+                     {
+                         float opacity = d2d_color_matrix_opacity(&matrix);
++                        if (opacity < 0.0f)
++                        {
++                            HRESULT hr = d2d_device_context_draw_builtin_color_filter(context, iface,
++                                    effect, &clsid, target_offset, image_rect, interpolation_mode,
++                                    composite_mode);
++                            if (SUCCEEDED(hr))
++                            {
++                                ID2D1Effect_Release(effect);
++                                return;
++                            }
++                        }
+                         ID2D1Effect_GetInput(effect, 0, &input);
+                         ID2D1Effect_Release(effect);
+                         if (input)
+@@ -14058,45 +15671,161 @@
+                         return;
+                     }
+                 }
++                else if (IsEqualGUID(&clsid, &d2d_clsid_tint)
++                        || IsEqualGUID(&clsid, &d2d_clsid_sepia)
++                        || IsEqualGUID(&clsid, &d2d_clsid_invert)
++                        || IsEqualGUID(&clsid, &d2d_clsid_exposure)
++                        || IsEqualGUID(&clsid, &CLSID_D2D1GammaTransfer)
++                        || IsEqualGUID(&clsid, &CLSID_D2D1LinearTransfer)
++                        || IsEqualGUID(&clsid, &d2d_clsid_posterize)
++                        || IsEqualGUID(&clsid, &d2d_clsid_highlights_shadows)
++                        || IsEqualGUID(&clsid, &d2d_clsid_chroma_key))
++                {
++                    ID2D1Image *fallback = NULL;
++                    HRESULT hr = d2d_device_context_draw_builtin_color_filter(context, iface,
++                            effect, &clsid, target_offset, image_rect, interpolation_mode,
++                            composite_mode);
++                    if (FAILED(hr))
++                        ID2D1Effect_GetInput(effect, 0, &fallback);
++                    ID2D1Effect_Release(effect);
++                    if (SUCCEEDED(hr))
++                        return;
++                    if (fallback)
++                    {
++                        d2d_device_context_draw_image_with_opacity(iface, fallback, target_offset,
++                                image_rect, interpolation_mode, composite_mode, 1.0f);
++                        ID2D1Image_Release(fallback);
++                    }
++                    return;
++                }
++                else if (IsEqualGUID(&clsid, &d2d_clsid_sharpen)
++                        || IsEqualGUID(&clsid, &CLSID_D2D1Morphology)
++                        || IsEqualGUID(&clsid, &CLSID_D2D1DirectionalBlur))
++                {
++                    ID2D1Image *fallback = NULL;
++                    HRESULT hr = d2d_device_context_draw_builtin_spatial_filter(context, iface,
++                            effect, &clsid, target_offset, image_rect, interpolation_mode,
++                            composite_mode);
++                    if (FAILED(hr))
++                        ID2D1Effect_GetInput(effect, 0, &fallback);
++                    ID2D1Effect_Release(effect);
++                    if (SUCCEEDED(hr))
++                        return;
++                    if (fallback)
++                    {
++                        d2d_device_context_draw_image_with_opacity(iface, fallback, target_offset,
++                                image_rect, interpolation_mode, composite_mode, 1.0f);
++                        ID2D1Image_Release(fallback);
++                    }
++                    return;
++                }
++                else if (IsEqualGUID(&clsid, &CLSID_D2D1Tile))
++                {
++                    ID2D1Image *fallback = NULL;
++                    HRESULT hr = d2d_device_context_draw_builtin_tile(context, iface, effect,
++                            target_offset, image_rect, interpolation_mode, composite_mode);
++                    if (FAILED(hr))
++                        ID2D1Effect_GetInput(effect, 0, &fallback);
++                    ID2D1Effect_Release(effect);
++                    if (SUCCEEDED(hr))
++                        return;
++                    if (fallback)
++                    {
++                        d2d_device_context_draw_image_with_opacity(iface, fallback, target_offset,
++                                image_rect, interpolation_mode, composite_mode, 1.0f);
++                        ID2D1Image_Release(fallback);
++                    }
++                    return;
++                }
++                else if (IsEqualGUID(&clsid, &CLSID_D2D1Blend))
++                {
++                    ID2D1Image *fallback = NULL;
++                    HRESULT hr = d2d_device_context_draw_builtin_blend(context, iface, effect,
++                            target_offset, image_rect, interpolation_mode, composite_mode);
++                    if (FAILED(hr))
++                        ID2D1Effect_GetInput(effect, 0, &fallback);
++                    ID2D1Effect_Release(effect);
++                    if (SUCCEEDED(hr))
++                        return;
++                    if (fallback)
++                    {
++                        d2d_device_context_draw_image_with_opacity(iface, fallback, target_offset,
++                                image_rect, interpolation_mode, composite_mode, 1.0f);
++                        ID2D1Image_Release(fallback);
++                    }
++                    return;
++                }
+                 else if (IsEqualGUID(&clsid, &CLSID_D2D1Composite))
+                 {
+-                    ID2D1Image *input0 = NULL, *input1 = NULL;
++                    ID2D1Image *inputs[8] = {NULL};
+                     D2D1_COMPOSITE_MODE comp_mode = D2D1_COMPOSITE_MODE_SOURCE_OVER;
++                    struct d2d_effect *effect_impl = unsafe_impl_from_ID2D1Effect(effect);
++                    unsigned int count = effect_impl ? effect_impl->input_count : 2;
+                     ID3D11BlendState *prev_bs;
+-
++                    unsigned int i;
++
++                    if (count > ARRAY_SIZE(inputs))
++                        count = ARRAY_SIZE(inputs);
+                     ID2D1Effect_GetValue(effect, D2D1_COMPOSITE_PROP_MODE, D2D1_PROPERTY_TYPE_ENUM,
+                             (BYTE *)&comp_mode, sizeof(comp_mode));
+-                    ID2D1Effect_GetInput(effect, 0, &input0);
+-                    ID2D1Effect_GetInput(effect, 1, &input1);
++                    if (comp_mode == D2D1_COMPOSITE_MODE_SOURCE_IN
++                            || comp_mode == D2D1_COMPOSITE_MODE_DESTINATION_IN
++                            || comp_mode == D2D1_COMPOSITE_MODE_SOURCE_ATOP
++                            || comp_mode == D2D1_COMPOSITE_MODE_DESTINATION_ATOP
++                            || comp_mode == D2D1_COMPOSITE_MODE_XOR
++                            || comp_mode == D2D1_COMPOSITE_MODE_MASK_INVERT)
++                    {
++                        HRESULT hr = d2d_device_context_draw_builtin_composite_shader(context,
++                                iface, effect, comp_mode, target_offset, image_rect,
++                                interpolation_mode, composite_mode);
++                        if (SUCCEEDED(hr))
++                        {
++                            ID2D1Effect_Release(effect);
++                            return;
++                        }
++                        if (count > 2)
++                        {
++                            ID2D1Effect_Release(effect);
++                            return;
++                        }
++                    }
++                    for (i = 0; i < count; ++i)
++                        ID2D1Effect_GetInput(effect, i, &inputs[i]);
+                     ID2D1Effect_Release(effect);
+ 
+-                    /* Direct2D Composite: input 0 is the destination, input 1 is the source. */
++                    /* Direct2D Composite: input 0 is the destination, later inputs are sources. */
+                     switch (comp_mode)
+                     {
+                         case D2D1_COMPOSITE_MODE_DESTINATION_OVER:
+-                            if (input1)
+-                                d2d_device_context_draw_image_with_opacity(iface, input1, target_offset,
+-                                        image_rect, interpolation_mode, D2D1_COMPOSITE_MODE_SOURCE_OVER, 1.0f);
+-                            if (input0)
+-                                d2d_device_context_draw_image_with_opacity(iface, input0, target_offset,
+-                                        image_rect, interpolation_mode, D2D1_COMPOSITE_MODE_SOURCE_OVER, 1.0f);
++                            for (i = 1; i < count; ++i)
++                            {
++                                if (inputs[i])
++                                    d2d_device_context_draw_image_with_opacity(iface, inputs[i],
++                                            target_offset, image_rect, interpolation_mode,
++                                            D2D1_COMPOSITE_MODE_SOURCE_OVER, 1.0f);
++                            }
++                            if (inputs[0])
++                                d2d_device_context_draw_image_with_opacity(iface, inputs[0],
++                                        target_offset, image_rect, interpolation_mode,
++                                        D2D1_COMPOSITE_MODE_SOURCE_OVER, 1.0f);
+                             break;
+ 
+                         case D2D1_COMPOSITE_MODE_DESTINATION_OUT:
+                         case D2D1_COMPOSITE_MODE_SOURCE_OUT:
+                             if (comp_mode == D2D1_COMPOSITE_MODE_SOURCE_OUT)
+                             {
+-                                /* O = S * (1 - Da): draw S first, then mask out where D is opaque. */
+-                                if (input1)
+-                                    d2d_device_context_draw_image_with_opacity(iface, input1, target_offset,
+-                                            image_rect, interpolation_mode, D2D1_COMPOSITE_MODE_SOURCE_OVER, 1.0f);
++                                if (inputs[1])
++                                    d2d_device_context_draw_image_with_opacity(iface, inputs[1],
++                                            target_offset, image_rect, interpolation_mode,
++                                            D2D1_COMPOSITE_MODE_SOURCE_OVER, 1.0f);
+                                 prev_bs = context->bs;
+                                 if ((context->bs = d2d_device_context_get_composite_blend_state(context,
+                                         D2D1_COMPOSITE_MODE_DESTINATION_OUT)))
+                                 {
+-                                    if (input0)
+-                                        d2d_device_context_draw_image_with_opacity(iface, input0, target_offset,
+-                                                image_rect, interpolation_mode, D2D1_COMPOSITE_MODE_SOURCE_OVER, 1.0f);
++                                    if (inputs[0])
++                                        d2d_device_context_draw_image_with_opacity(iface, inputs[0],
++                                                target_offset, image_rect, interpolation_mode,
++                                                D2D1_COMPOSITE_MODE_SOURCE_OVER, 1.0f);
+                                     context->bs = prev_bs;
+                                 }
+                                 else
+@@ -14104,16 +15833,18 @@
+                             }
+                             else
+                             {
+-                                if (input0)
+-                                    d2d_device_context_draw_image_with_opacity(iface, input0, target_offset,
+-                                            image_rect, interpolation_mode, D2D1_COMPOSITE_MODE_SOURCE_OVER, 1.0f);
++                                if (inputs[0])
++                                    d2d_device_context_draw_image_with_opacity(iface, inputs[0],
++                                            target_offset, image_rect, interpolation_mode,
++                                            D2D1_COMPOSITE_MODE_SOURCE_OVER, 1.0f);
+                                 prev_bs = context->bs;
+                                 if ((context->bs = d2d_device_context_get_composite_blend_state(context,
+                                         D2D1_COMPOSITE_MODE_DESTINATION_OUT)))
+                                 {
+-                                    if (input1)
+-                                        d2d_device_context_draw_image_with_opacity(iface, input1, target_offset,
+-                                                image_rect, interpolation_mode, D2D1_COMPOSITE_MODE_SOURCE_OVER, 1.0f);
++                                    if (inputs[1])
++                                        d2d_device_context_draw_image_with_opacity(iface, inputs[1],
++                                                target_offset, image_rect, interpolation_mode,
++                                                D2D1_COMPOSITE_MODE_SOURCE_OVER, 1.0f);
+                                     context->bs = prev_bs;
+                                 }
+                                 else
+@@ -14122,16 +15853,21 @@
+                             break;
+ 
+                         case D2D1_COMPOSITE_MODE_PLUS:
+-                            if (input0)
+-                                d2d_device_context_draw_image_with_opacity(iface, input0, target_offset,
+-                                        image_rect, interpolation_mode, D2D1_COMPOSITE_MODE_SOURCE_OVER, 1.0f);
++                            if (inputs[0])
++                                d2d_device_context_draw_image_with_opacity(iface, inputs[0],
++                                        target_offset, image_rect, interpolation_mode,
++                                        D2D1_COMPOSITE_MODE_SOURCE_OVER, 1.0f);
+                             prev_bs = context->bs;
+                             if ((context->bs = d2d_device_context_get_composite_blend_state(context,
+                                     D2D1_COMPOSITE_MODE_PLUS)))
+                             {
+-                                if (input1)
+-                                    d2d_device_context_draw_image_with_opacity(iface, input1, target_offset,
+-                                            image_rect, interpolation_mode, D2D1_COMPOSITE_MODE_SOURCE_OVER, 1.0f);
++                                for (i = 1; i < count; ++i)
++                                {
++                                    if (inputs[i])
++                                        d2d_device_context_draw_image_with_opacity(iface, inputs[i],
++                                                target_offset, image_rect, interpolation_mode,
++                                                D2D1_COMPOSITE_MODE_SOURCE_OVER, 1.0f);
++                                }
+                                 context->bs = prev_bs;
+                             }
+                             else
+@@ -14139,27 +15875,30 @@
+                             break;
+ 
+                         case D2D1_COMPOSITE_MODE_SOURCE_COPY:
+-                            if (input1)
+-                                d2d_device_context_draw_image_with_opacity(iface, input1, target_offset,
+-                                        image_rect, interpolation_mode, D2D1_COMPOSITE_MODE_SOURCE_COPY, 1.0f);
++                            if (count > 1 ? inputs[1] : inputs[0])
++                                d2d_device_context_draw_image_with_opacity(iface,
++                                        count > 1 ? inputs[1] : inputs[0], target_offset, image_rect,
++                                        interpolation_mode, D2D1_COMPOSITE_MODE_SOURCE_COPY, 1.0f);
+                             break;
+ 
+                         case D2D1_COMPOSITE_MODE_SOURCE_OVER:
+                         default:
+                             if (comp_mode != D2D1_COMPOSITE_MODE_SOURCE_OVER)
+                                 FIXME("Unhandled composite mode %#x, using source-over.\n", comp_mode);
+-                            if (input0)
+-                                d2d_device_context_draw_image_with_opacity(iface, input0, target_offset,
+-                                        image_rect, interpolation_mode, D2D1_COMPOSITE_MODE_SOURCE_OVER, 1.0f);
+-                            if (input1)
+-                                d2d_device_context_draw_image_with_opacity(iface, input1, target_offset,
+-                                        image_rect, interpolation_mode, D2D1_COMPOSITE_MODE_SOURCE_OVER, 1.0f);
++                            for (i = 0; i < count; ++i)
++                            {
++                                if (inputs[i])
++                                    d2d_device_context_draw_image_with_opacity(iface, inputs[i],
++                                            target_offset, image_rect, interpolation_mode,
++                                            D2D1_COMPOSITE_MODE_SOURCE_OVER, 1.0f);
++                            }
+                             break;
+                     }
+-                    if (input1)
+-                        ID2D1Image_Release(input1);
+-                    if (input0)
+-                        ID2D1Image_Release(input0);
++                    for (i = 0; i < count; ++i)
++                    {
++                        if (inputs[i])
++                            ID2D1Image_Release(inputs[i]);
++                    }
+                     return;
+                 }
+                 else if (IsEqualGUID(&clsid, &d2d_clsid_cross_fade))
+@@ -14173,20 +15912,18 @@
+                     if (input0)
+                     {
+                         d2d_device_context_draw_image_with_opacity(iface, input0, target_offset,
+-                                image_rect, interpolation_mode, composite_mode, 1.0f - weight);
++                                image_rect, interpolation_mode, composite_mode, weight);
+                         ID2D1Image_Release(input0);
+                     }
+                     if (input1)
+                     {
+                         d2d_device_context_draw_image_with_opacity(iface, input1, target_offset,
+-                                image_rect, interpolation_mode, composite_mode, weight);
++                                image_rect, interpolation_mode, composite_mode, 1.0f - weight);
+                         ID2D1Image_Release(input1);
+                     }
+                     return;
+                 }
+-                else if (IsEqualGUID(&clsid, &CLSID_D2D1LinearTransfer)
+-                        || IsEqualGUID(&clsid, &CLSID_D2D1Tile)
+-                        || IsEqualGUID(&clsid, &CLSID_D2D1Premultiply))
++                else if (IsEqualGUID(&clsid, &CLSID_D2D1Premultiply))
+                 {
+                     ID2D1Effect_GetInput(effect, 0, &input);
+                     ID2D1Effect_Release(effect);
+@@ -14997,21 +16734,11 @@
+         D2D1_BLEND_MODE blend_mode, const D2D1_POINT_2F *target_offset, const D2D1_RECT_F *image_rect,
+         D2D1_INTERPOLATION_MODE interpolation_mode)
+ {
+-    struct d2d_device_context *context = impl_from_ID2D1DeviceContext(iface);
+-
+     TRACE("iface %p, image %p, blend_mode %u, target_offset %s, image_rect %s, interpolation_mode %u.\n",
+             iface, image, blend_mode, debug_d2d_point_2f(target_offset), debug_d2d_rect_f(image_rect),
+             interpolation_mode);
+-    if (!image) return;
+-    d2d_device_context_flush_batches(context);
+-    if (context->target.type == D2D_TARGET_COMMAND_LIST)
+-    {
+-        d2d_command_list_draw_image(context->target.command_list, image, target_offset, image_rect,
+-                interpolation_mode, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+-        return;
+-    }
+-    ID2D1DeviceContext_DrawImage((ID2D1DeviceContext *)iface, image, target_offset, image_rect,
+-            interpolation_mode, D2D1_COMPOSITE_MODE_SOURCE_OVER);
++    d2d_device_context_blend_image_impl(iface, image, blend_mode, target_offset, image_rect,
++            interpolation_mode);
+ }
+ 
+ static const struct ID2D1DeviceContext6Vtbl d2d_device_context_vtbl =
+@@ -17936,6 +19663,18 @@
+                 ID3D11PixelShader_Release(device->builtin_effect_ps_alpha_mask);
+             if (device->builtin_effect_ps_blur)
+                 ID3D11PixelShader_Release(device->builtin_effect_ps_blur);
++            if (device->builtin_effect_ps_color)
++                ID3D11PixelShader_Release(device->builtin_effect_ps_color);
++            if (device->builtin_effect_ps_spatial)
++                ID3D11PixelShader_Release(device->builtin_effect_ps_spatial);
++            if (device->builtin_effect_ps_dirblur)
++                ID3D11PixelShader_Release(device->builtin_effect_ps_dirblur);
++            if (device->builtin_effect_ps_tile)
++                ID3D11PixelShader_Release(device->builtin_effect_ps_tile);
++            if (device->builtin_effect_ps_blend)
++                ID3D11PixelShader_Release(device->builtin_effect_ps_blend);
++            if (device->builtin_effect_ps_composite)
++                ID3D11PixelShader_Release(device->builtin_effect_ps_composite);
+         }
+         if (device->shape_resources_ready)
+         {
+@@ -18187,8 +19926,8 @@
+     "cbuffer effect_cb : register(b0)\n"
+     "{\n"
+     "    float4 corners[4];   /* xy: clip space, zw: scene position */\n"
+-    "    float4 uv_rects[4];  /* per input: left, top, right, bottom */\n"
+-    "    float4 texel_sizes[4]; /* per input: 1/width, 1/height */\n"
++    "    float4 uv_rects[8];  /* per input: left, top, right, bottom */\n"
++    "    float4 texel_sizes[8]; /* per input: 1/width, 1/height */\n"
+     "};\n"
+     "\n"
+     "struct vs_out\n"
+@@ -18199,6 +19938,10 @@
+     "    float4 uv1 : TEXCOORD1;\n"
+     "    float4 uv2 : TEXCOORD2;\n"
+     "    float4 uv3 : TEXCOORD3;\n"
++    "    float4 uv4 : TEXCOORD4;\n"
++    "    float4 uv5 : TEXCOORD5;\n"
++    "    float4 uv6 : TEXCOORD6;\n"
++    "    float4 uv7 : TEXCOORD7;\n"
+     "};\n"
+     "\n"
+     "float4 input_uv(float4 rect, float4 texel, float2 t)\n"
+@@ -18217,6 +19960,10 @@
+     "    o.uv1 = input_uv(uv_rects[1], texel_sizes[1], t);\n"
+     "    o.uv2 = input_uv(uv_rects[2], texel_sizes[2], t);\n"
+     "    o.uv3 = input_uv(uv_rects[3], texel_sizes[3], t);\n"
++    "    o.uv4 = input_uv(uv_rects[4], texel_sizes[4], t);\n"
++    "    o.uv5 = input_uv(uv_rects[5], texel_sizes[5], t);\n"
++    "    o.uv6 = input_uv(uv_rects[6], texel_sizes[6], t);\n"
++    "    o.uv7 = input_uv(uv_rects[7], texel_sizes[7], t);\n"
+     "    return o;\n"
+     "}\n";
+ 
+diff --git a/dlls/d2d1/effect.c b/dlls/d2d1/effect.c
+--- a/dlls/d2d1/effect.c
++++ b/dlls/d2d1/effect.c
+@@ -19,6 +19,8 @@
+ #include "d2d1_private.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(d2d);
++
++static HRESULT d2d_effect_transform_graph_initialize_nodes(struct d2d_transform_graph *graph);
+ 
+ static inline struct d2d_transform *impl_from_ID2D1OffsetTransform(ID2D1OffsetTransform *iface)
+ {
+@@ -2315,7 +2317,7 @@
+ {
+     static const struct tile_properties properties =
+     {
+-        .rect = {0.0f, 0.0f, 0.0f, 0.0f},
++        .rect = {0.0f, 0.0f, 100.0f, 100.0f},
+     };
+     return d2d_effect_create_impl(effect, &properties, sizeof(properties));
+ }
+@@ -2377,18 +2379,21 @@
+ static const WCHAR posterize_description[] =
+ L"<?xml version='1.0'?><Effect>"
+ L"<Property name='DisplayName' type='string' value='Posterize'/>"
++L"<Property name='Author' type='string' value='The Wine Project'/>"
++L"<Property name='Category' type='string' value='Filter'/>"
++L"<Property name='Description' type='string' value='Posterize'/>"
+ L"<Inputs><Input name='Source'/></Inputs>"
+-L"<Property name='RedValue' type='uint32'/>"
+-L"<Property name='GreenValue' type='uint32'/>"
+-L"<Property name='BlueValue' type='uint32'/></Effect>";
++L"<Property name='RedValueCount' type='uint32'/>"
++L"<Property name='GreenValueCount' type='uint32'/>"
++L"<Property name='BlueValueCount' type='uint32'/></Effect>";
+ struct posterize_properties { UINT32 red_value, green_value, blue_value; };
+ EFFECT_PROPERTY_RW(posterize, red_value, UINT32)
+ EFFECT_PROPERTY_RW(posterize, green_value, UINT32)
+ EFFECT_PROPERTY_RW(posterize, blue_value, UINT32)
+ static const D2D1_PROPERTY_BINDING posterize_bindings[] = {
+-    { L"RedValue", BINDING_RW(posterize, red_value) },
+-    { L"GreenValue", BINDING_RW(posterize, green_value) },
+-    { L"BlueValue", BINDING_RW(posterize, blue_value) },
++    { L"RedValueCount", BINDING_RW(posterize, red_value) },
++    { L"GreenValueCount", BINDING_RW(posterize, green_value) },
++    { L"BlueValueCount", BINDING_RW(posterize, blue_value) },
+ };
+ static HRESULT __stdcall posterize_factory(IUnknown **effect) {
+     static const struct posterize_properties p = {4, 4, 4};
+@@ -2398,6 +2403,9 @@
+ static const WCHAR sepia_description[] =
+ L"<?xml version='1.0'?><Effect>"
+ L"<Property name='DisplayName' type='string' value='Sepia'/>"
++L"<Property name='Author' type='string' value='The Wine Project'/>"
++L"<Property name='Category' type='string' value='Filter'/>"
++L"<Property name='Description' type='string' value='Sepia'/>"
+ L"<Inputs><Input name='Source'/></Inputs>"
+ L"<Property name='Intensity' type='float'/>"
+ L"<Property name='AlphaMode' type='enum'/></Effect>";
+@@ -2416,6 +2424,9 @@
+ static const WCHAR invert_description[] =
+ L"<?xml version='1.0'?><Effect>"
+ L"<Property name='DisplayName' type='string' value='Invert'/>"
++L"<Property name='Author' type='string' value='The Wine Project'/>"
++L"<Property name='Category' type='string' value='Filter'/>"
++L"<Property name='Description' type='string' value='Invert'/>"
+ L"<Inputs><Input name='Source'/></Inputs></Effect>";
+ static HRESULT __stdcall invert_factory(IUnknown **effect) {
+     return d2d_effect_create_impl(effect, NULL, 0);
+@@ -2424,6 +2435,9 @@
+ static const WCHAR gamma_transfer_description[] =
+ L"<?xml version='1.0'?><Effect>"
+ L"<Property name='DisplayName' type='string' value='Gamma Transfer'/>"
++L"<Property name='Author' type='string' value='The Wine Project'/>"
++L"<Property name='Category' type='string' value='Filter'/>"
++L"<Property name='Description' type='string' value='Gamma Transfer'/>"
+ L"<Inputs><Input name='Source'/></Inputs>"
+ L"<Property name='RedAmplitude' type='float'/><Property name='RedExponent' type='float'/>"
+ L"<Property name='RedOffset' type='float'/><Property name='RedDisable' type='bool'/>"
+@@ -2471,6 +2485,9 @@
+ static const WCHAR highlights_shadows_description[] =
+ L"<?xml version='1.0'?><Effect>"
+ L"<Property name='DisplayName' type='string' value='Highlights and Shadows'/>"
++L"<Property name='Author' type='string' value='The Wine Project'/>"
++L"<Property name='Category' type='string' value='Filter'/>"
++L"<Property name='Description' type='string' value='Highlights and Shadows'/>"
+ L"<Inputs><Input name='Source'/></Inputs>"
+ L"<Property name='Highlights' type='float'/><Property name='Shadows' type='float'/>"
+ L"<Property name='Clarity' type='float'/><Property name='InputGamma' type='enum'/>"
+@@ -2496,6 +2513,9 @@
+ static const WCHAR morphology_description[] =
+ L"<?xml version='1.0'?><Effect>"
+ L"<Property name='DisplayName' type='string' value='Morphology'/>"
++L"<Property name='Author' type='string' value='The Wine Project'/>"
++L"<Property name='Category' type='string' value='Filter'/>"
++L"<Property name='Description' type='string' value='Morphology'/>"
+ L"<Inputs><Input name='Source'/></Inputs>"
+ L"<Property name='Mode' type='enum'/><Property name='Width' type='uint32'/>"
+ L"<Property name='Height' type='uint32'/></Effect>";
+@@ -2516,6 +2536,9 @@
+ static const WCHAR sharpen_description[] =
+ L"<?xml version='1.0'?><Effect>"
+ L"<Property name='DisplayName' type='string' value='Sharpen'/>"
++L"<Property name='Author' type='string' value='The Wine Project'/>"
++L"<Property name='Category' type='string' value='Filter'/>"
++L"<Property name='Description' type='string' value='Sharpen'/>"
+ L"<Inputs><Input name='Source'/></Inputs>"
+ L"<Property name='Sharpness' type='float'/><Property name='Threshold' type='float'/></Effect>";
+ struct sharpen_properties { float sharpness, threshold; };
+@@ -2533,6 +2556,9 @@
+ static const WCHAR tint_description[] =
+ L"<?xml version='1.0'?><Effect>"
+ L"<Property name='DisplayName' type='string' value='Tint'/>"
++L"<Property name='Author' type='string' value='The Wine Project'/>"
++L"<Property name='Category' type='string' value='Filter'/>"
++L"<Property name='Description' type='string' value='Tint'/>"
+ L"<Inputs><Input name='Source'/></Inputs>"
+ L"<Property name='Color' type='vector4'/><Property name='ClampOutput' type='bool'/></Effect>";
+ struct tint_properties { D2D_VECTOR_4F color; BOOL clamp_output; };
+@@ -2550,6 +2576,9 @@
+ static const WCHAR chroma_key_description[] =
+ L"<?xml version='1.0'?><Effect>"
+ L"<Property name='DisplayName' type='string' value='Chroma Key'/>"
++L"<Property name='Author' type='string' value='The Wine Project'/>"
++L"<Property name='Category' type='string' value='Filter'/>"
++L"<Property name='Description' type='string' value='Chroma Key'/>"
+ L"<Inputs><Input name='Source'/></Inputs>"
+ L"<Property name='Color' type='vector3'/><Property name='Tolerance' type='float'/>"
+ L"<Property name='InvertAlpha' type='bool'/><Property name='Feather' type='bool'/></Effect>";
+@@ -2572,12 +2601,15 @@
+ static const WCHAR exposure_description[] =
+ L"<?xml version='1.0'?><Effect>"
+ L"<Property name='DisplayName' type='string' value='Exposure'/>"
++L"<Property name='Author' type='string' value='The Wine Project'/>"
++L"<Property name='Category' type='string' value='Filter'/>"
++L"<Property name='Description' type='string' value='Exposure'/>"
+ L"<Inputs><Input name='Source'/></Inputs>"
+-L"<Property name='Value' type='float'/></Effect>";
++L"<Property name='ExposureValue' type='float'/></Effect>";
+ struct exposure_properties { float value; };
+ EFFECT_PROPERTY_RW(exposure, value, FLOAT)
+ static const D2D1_PROPERTY_BINDING exposure_bindings[] = {
+-    { L"Value", BINDING_RW(exposure, value) },
++    { L"ExposureValue", BINDING_RW(exposure, value) },
+ };
+ static HRESULT __stdcall exposure_factory(IUnknown **effect) {
+     static const struct exposure_properties p = {0.0f};
+@@ -3691,6 +3723,8 @@
+         {
+             if (FAILED(hr = ID2D1EffectImpl_SetGraph(effect->impl, &effect->graph->ID2D1TransformGraph_iface)))
+                 WARN("Failed to set a new transform graph, hr %#lx.\n", hr);
++            else if (FAILED(hr = d2d_effect_transform_graph_initialize_nodes(effect->graph)))
++                WARN("Failed to initialize new graph nodes, hr %#lx.\n", hr);
+         }
+     }
+ 
+@@ -4102,8 +4136,16 @@
+ static HRESULT STDMETHODCALLTYPE d2d_draw_info_SetInputDescription(ID2D1DrawInfo *iface,
+         UINT32 index, D2D1_INPUT_DESCRIPTION description)
+ {
++    struct d2d_render_info *render_info = impl_from_ID2D1DrawInfo(iface);
++
+     TRACE("iface %p, index %u, filter %#x, level_of_detail_count %u.\n",
+             iface, index, description.filter, description.levelOfDetailCount);
++
++    if (index < ARRAY_SIZE(render_info->input_descriptions))
++    {
++        render_info->input_descriptions[index] = description;
++        render_info->input_descriptions_mask |= 1u << index;
++    }
+ 
+     return S_OK;
+ }
+diff --git a/dlls/d2d1/d2d1_private.h b/dlls/d2d1/d2d1_private.h
+--- a/dlls/d2d1/d2d1_private.h
++++ b/dlls/d2d1/d2d1_private.h
+@@ -479,9 +479,11 @@
+     ID3D11VertexShader *effect_vs;
+     ID3D11Buffer *effect_vs_cb;
+     ID3D11Buffer *effect_vertex_cb;
+-    /* Built-in effect pixel shader constants (Shadow / GaussianBlur). */
++    /* Built-in effect pixel shader constants (Shadow / GaussianBlur and the
++     * YMM4 built-in filter effects). */
+     ID3D11Buffer *builtin_effect_cb;
+     ID3D11SamplerState *builtin_effect_sampler;
++    ID3D11SamplerState *builtin_effect_sampler_linear;
+     ID3D11BlendState *builtin_effect_mul_bs;
+     /* Set for the duration of a single draw to make the shape pixel shader
+      * apply the sRGB transfer function to the sampled colour. Used by the
+@@ -1135,11 +1137,17 @@
+     ID3D11Buffer *quad_ib, *quad_vb;
+ 
+     /* GPU implementations of the built-in Shadow / AlphaMask / GaussianBlur
+-     * effects, compiled lazily once per device. */
++     * effects and the color/filter effects, compiled lazily once per device. */
+     ID3D11PixelShader *builtin_effect_ps_shadow;
+     ID3D11PixelShader *builtin_effect_ps_copy;
+     ID3D11PixelShader *builtin_effect_ps_alpha_mask;
+     ID3D11PixelShader *builtin_effect_ps_blur;
++    ID3D11PixelShader *builtin_effect_ps_color;
++    ID3D11PixelShader *builtin_effect_ps_spatial;
++    ID3D11PixelShader *builtin_effect_ps_dirblur;
++    ID3D11PixelShader *builtin_effect_ps_tile;
++    ID3D11PixelShader *builtin_effect_ps_blend;
++    ID3D11PixelShader *builtin_effect_ps_composite;
+     BOOL builtin_effect_shaders_ready;
+ 
+     struct d2d_indexed_objects shaders;
+@@ -1298,6 +1306,10 @@
+     D2D1_VERTEX_RANGE vertex_range;
+     GUID vertex_shader;
+     BOOL has_vertex_shader;
++
++    /* Input descriptions set through ID2D1DrawInfo::SetInputDescription(). */
++    UINT32 input_descriptions_mask;
++    D2D1_INPUT_DESCRIPTION input_descriptions[8];
+ };
+ 
+ struct d2d_transform_node
+@@ -1363,6 +1375,10 @@
+ HRESULT d2d_factory_register_builtin_effect(struct d2d_factory *factory, REFCLSID effect_id,
+         const WCHAR *property_xml, const D2D1_PROPERTY_BINDING *bindings, UINT32 binding_count,
+         PD2D1_EFFECT_FACTORY effect_factory);
++
++void d2d_device_context_blend_image_impl(ID2D1DeviceContext6 *iface, ID2D1Image *image,
++        D2D1_BLEND_MODE blend_mode, const D2D1_POINT_2F *target_offset,
++        const D2D1_RECT_F *image_rect, D2D1_INTERPOLATION_MODE interpolation_mode);
+ 
+ struct d2d_vertex_buffer
+ {
+@@ -1450,6 +1466,9 @@
+ void d2d_command_list_draw_image(struct d2d_command_list *command_list, ID2D1Image *image,
+         const D2D1_POINT_2F *target_offset, const D2D1_RECT_F *image_rect, D2D1_INTERPOLATION_MODE interpolation_mode,
+         D2D1_COMPOSITE_MODE composite_mode);
++void d2d_command_list_blend_image(struct d2d_command_list *command_list, ID2D1Image *image,
++        D2D1_BLEND_MODE blend_mode, const D2D1_POINT_2F *target_offset,
++        const D2D1_RECT_F *image_rect, D2D1_INTERPOLATION_MODE interpolation_mode);
+ void d2d_command_list_fill_mesh(struct d2d_command_list *command_list, const struct d2d_device_context *context,
+         ID2D1Mesh *mesh, ID2D1Brush *orig_brush);
+ void d2d_command_list_fill_opacity_mask(struct d2d_command_list *command_list, const struct d2d_device_context *context,
+diff --git a/dlls/d2d1/command_list.c b/dlls/d2d1/command_list.c
+--- a/dlls/d2d1/command_list.c
++++ b/dlls/d2d1/command_list.c
+@@ -41,6 +41,7 @@
+     D2D_COMMAND_DRAW_RECTANGLE,
+     D2D_COMMAND_DRAW_BITMAP,
+     D2D_COMMAND_DRAW_IMAGE,
++    D2D_COMMAND_BLEND_IMAGE,
+     D2D_COMMAND_FILL_MESH,
+     D2D_COMMAND_FILL_OPACITY_MASK,
+     D2D_COMMAND_FILL_GEOMETRY,
+@@ -222,6 +223,16 @@
+     ID2D1Image *image;
+     D2D1_INTERPOLATION_MODE interpolation_mode;
+     D2D1_COMPOSITE_MODE composite_mode;
++    size_t target_offset;
++    size_t image_rect;
++};
++
++struct d2d_command_blend_image
++{
++    struct d2d_command c;
++    ID2D1Image *image;
++    D2D1_BLEND_MODE blend_mode;
++    D2D1_INTERPOLATION_MODE interpolation_mode;
+     size_t target_offset;
+     size_t image_rect;
+ };
+@@ -474,6 +485,18 @@
+                         c->interpolation_mode, c->composite_mode);
+                 break;
+             }
++            case D2D_COMMAND_BLEND_IMAGE:
++            {
++                const struct d2d_command_blend_image *c = data;
++                const D2D1_POINT_2F *target_offset;
++                const D2D1_RECT_F *image_rect;
++
++                target_offset = d2d_command_list_get_field(data, c->target_offset);
++                image_rect = d2d_command_list_get_field(data, c->image_rect);
++                hr = ID2D1CommandSink_DrawImage(sink, c->image, target_offset, image_rect,
++                        c->interpolation_mode, D2D1_COMPOSITE_MODE_SOURCE_OVER);
++                break;
++            }
+             case D2D_COMMAND_FILL_MESH:
+             {
+                 const struct d2d_command_fill_mesh *c = data;
+@@ -693,6 +716,32 @@
+             case D2D_COMMAND_DRAW_IMAGE:
+             {
+                 const struct d2d_command_draw_image *c = data;
++                const D2D1_POINT_2F *offset = d2d_command_list_get_field(data, c->target_offset);
++                const D2D1_RECT_F *image_rect = d2d_command_list_get_field(data, c->image_rect);
++                if (image_rect)
++                    rect = *image_rect;
++                else if (FAILED(ID2D1DeviceContext_GetImageLocalBounds(context, c->image, &rect)))
++                    break;
++                if (image_rect)
++                {
++                    float width = rect.right - rect.left;
++                    float height = rect.bottom - rect.top;
++                    D2D1_POINT_2F o = offset ? *offset : (D2D1_POINT_2F){0.0f, 0.0f};
++                    rect = (D2D1_RECT_F){o.x, o.y, o.x + width, o.y + height};
++                }
++                else if (offset)
++                {
++                    rect.left += offset->x;
++                    rect.top += offset->y;
++                    rect.right += offset->x;
++                    rect.bottom += offset->y;
++                }
++                d2d_command_list_include_rect(bounds, &has_bounds, &rect, &transform);
++                break;
++            }
++            case D2D_COMMAND_BLEND_IMAGE:
++            {
++                const struct d2d_command_blend_image *c = data;
+                 const D2D1_POINT_2F *offset = d2d_command_list_get_field(data, c->target_offset);
+                 const D2D1_RECT_F *image_rect = d2d_command_list_get_field(data, c->image_rect);
+                 if (image_rect)
+@@ -891,6 +940,15 @@
+                 const D2D1_RECT_F *image_rect = d2d_command_list_get_field(data, c->image_rect);
+                 ID2D1DeviceContext_DrawImage(context, c->image, offset, image_rect,
+                         c->interpolation_mode, c->composite_mode);
++                break;
++            }
++            case D2D_COMMAND_BLEND_IMAGE:
++            {
++                const struct d2d_command_blend_image *c = data;
++                const D2D1_POINT_2F *offset = d2d_command_list_get_field(data, c->target_offset);
++                const D2D1_RECT_F *image_rect = d2d_command_list_get_field(data, c->image_rect);
++                d2d_device_context_blend_image_impl((ID2D1DeviceContext6 *)context, c->image,
++                        c->blend_mode, offset, image_rect, c->interpolation_mode);
+                 break;
+             }
+             case D2D_COMMAND_FILL_MESH:
+@@ -1540,6 +1598,34 @@
+     }
+ }
+ 
++void d2d_command_list_blend_image(struct d2d_command_list *command_list, ID2D1Image *image,
++        D2D1_BLEND_MODE blend_mode, const D2D1_POINT_2F *target_offset,
++        const D2D1_RECT_F *image_rect, D2D1_INTERPOLATION_MODE interpolation_mode)
++{
++    struct d2d_command_blend_image *command;
++    size_t size, offset;
++    BYTE *data;
++
++    size = sizeof(*command);
++    if (target_offset) size += sizeof(*target_offset);
++    if (image_rect) size += sizeof(*image_rect);
++
++    d2d_command_list_reference_object(command_list, image);
++
++    if ((command = d2d_command_list_require_space(command_list, size)))
++    {
++        command->c.op = D2D_COMMAND_BLEND_IMAGE;
++        command->image = image;
++        command->blend_mode = blend_mode;
++        command->interpolation_mode = interpolation_mode;
++
++        data = (BYTE *)command;
++        offset = sizeof(*command);
++        command->target_offset = d2d_command_list_write_field(data, &offset, target_offset, sizeof(*target_offset));
++        command->image_rect = d2d_command_list_write_field(data, &offset, image_rect, sizeof(*image_rect));
++    }
++}
++
+ void d2d_command_list_fill_mesh(struct d2d_command_list *command_list, const struct d2d_device_context *context,
+         ID2D1Mesh *mesh, ID2D1Brush *orig_brush)
+ {

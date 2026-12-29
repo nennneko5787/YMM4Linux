@@ -1,0 +1,102 @@
+YMM4 Linux optimization: wined3d GDI present paths for embedded children and
+plain FLIP/SEQUENTIAL swapchains.
+
+Base: https://github.com/giang17/wine branch d2d1-dcomp-11.0
+      release build-11.0-1428-g72a2955fc3 (Wine 11.0 based)
+      72a2955fc3f6ebabddff460865d9e4168bea94e1
+
+Two present-path changes for YMM4:
+
+1. Keep top-level windows with WS_CLIPCHILDREN on the GDI present path when
+   choosing between GL and GDI present in wined3d_swapchain_init().  WPF's
+   hardware renderer uses D3D9 and hosts YMM4's preview in a WinFormsHost
+   child HWND.  Child HWNDs share the parent's window surface in Wine, and a
+   GL buffer swap overwrites the whole window ignoring the child clip, which
+   leaves the preview blank.  The GDI blit draws through a style-clipped
+   window DC, so WS_CLIPCHILDREN keeps embedded child windows visible above
+   the hardware-rendered parent frame.  With the old condition YMM4's D3D9
+   swapchain took the GL path and the preview disappeared whenever the parent
+   window painted.
+
+2. YMM4's preview renders into a plain child HWND whose FLIP_SEQUENTIAL
+   swapchain has no DirectComposition target, premultiplied alpha, dirty
+   rects, scroll present, or DComp child marker.  swapchain_blit_gdi() still
+   took the composition-buffer branch, doing a StretchBlt into a temporary
+   DIB, two extra full-surface memcpys and a BitBlt to the window on every
+   Present().  StretchBlt straight from the downloaded backbuffer DC into the
+   window DC instead, as the non-FLIP path already does.  This removes the
+   extra CPU copies and reduces preview present overhead without changing
+   the rendered image.
+
+This patch is licensed under the LGPL-2.1-or-later like Wine's wined3d
+sources.
+
+diff --git a/dlls/wined3d/swapchain.c b/dlls/wined3d/swapchain.c
+index 3b1283b..86919a1 100644
+--- a/dlls/wined3d/swapchain.c
++++ b/dlls/wined3d/swapchain.c
+@@ -1670,6 +1670,34 @@ static void swapchain_blit_gdi(struct wined3d_swapchain *swapchain,
+ 
+     TRACE("Created source DC %p, bitmap %p for backbuffer %p.\n", src_dc, bitmap, back_buffer);
+ 
++    /* Plain FLIP/SEQUENTIAL swapchains on a regular window (no DirectComposition
++     * target, no premultiplied alpha, no dirty-rect/scroll present) only need the
++     * backbuffer scaled into the window.  The composition-buffer path below is
++     * for DComp layers and otherwise adds a full StretchBlt into a DIB plus two
++     * full-surface copies before the window blit.  Stretch straight from the
++     * downloaded backbuffer DC instead, as the non-FLIP branch does. */
++    if (!swapchain->premultiplied_alpha
++            && !swapchain->dcomp_target && !swapchain->dcomp_topmost
++            && !GetPropW(swapchain->win_handle, WINE_DCOMP_IS_CHILD_PROP)
++            && !swapchain->cs_present_dirty_rect_count
++            && !swapchain->cs_present_scroll_valid
++            && (swapchain->state.desc.swap_effect == WINED3D_SWAP_EFFECT_FLIP_SEQUENTIAL
++            || swapchain->state.desc.swap_effect == WINED3D_SWAP_EFFECT_SEQUENTIAL))
++    {
++        unsigned int dst_w = dst_rect->right - dst_rect->left;
++        unsigned int dst_h = dst_rect->bottom - dst_rect->top;
++        unsigned int src_w = src_rect->right - src_rect->left;
++        unsigned int src_h = src_rect->bottom - src_rect->top;
++        BOOL fresh;
++        HDC blit_dc = swapchain_get_blit_dc(swapchain, &fresh);
++
++        if (!StretchBlt(blit_dc, dst_rect->left, dst_rect->top, dst_w, dst_h,
++                src_dc, src_rect->left, src_rect->top, src_w, src_h, SRCCOPY))
++            ERR("Failed to blit.\n");
++        swapchain_release_blit_dc(swapchain, blit_dc, fresh);
++        goto done;
++    }
++
+     if (swapchain->premultiplied_alpha
+             || swapchain->state.desc.swap_effect == WINED3D_SWAP_EFFECT_FLIP_SEQUENTIAL
+             || swapchain->state.desc.swap_effect == WINED3D_SWAP_EFFECT_SEQUENTIAL)
+@@ -3573,10 +3601,16 @@ static HRESULT wined3d_swapchain_init(struct wined3d_swapchain *swapchain, struc
+     /* WS_CHILD and WS_POPUP swapchains keep the GDI path: dcomp composition
+      * windows depend on it, and WS_POPUP windows (settings dialogs, context
+      * menus) paint black on the GL path until first interaction (empirical,
+-     * shibco patch 0055). A swapchain that dxgi later marks force_gdi_present
+-     * still takes the GDI branch at present time — swapchain_gl_present()
+-     * checks that field first. Swapchains are routinely created before the
+-     * first ShowWindow(), so visibility is not part of the test.
++     * shibco patch 0055).  Top-level windows with WS_CLIPCHILDREN keep the GDI
++     * path too: WPF's hardware renderer (D3D9) hosts its WinFormsHost preview
++     * in a child HWND whose pixels live in the shared window surface, and a
++     * GL buffer swap overwrites that surface ignoring the child clip, leaving
++     * the preview blank.  The GDI blit draws through a style-clipped window DC
++     * so embedded children stay visible above the parent's frame.  A swapchain
++     * that dxgi later marks force_gdi_present still takes the GDI branch at
++     * present time — swapchain_gl_present() checks that field first.
++     * Swapchains are routinely created before the first ShowWindow(), so
++     * visibility is not part of the test.
+      *
+      * ID2D1HwndRenderTarget top-level windows stay on the GDI path too: on
+      * the GL path their first present never becomes visible (the window
+@@ -3589,7 +3623,7 @@ static HRESULT wined3d_swapchain_init(struct wined3d_swapchain *swapchain, struc
+     {
+         LONG style = GetWindowLongW(window, GWL_STYLE);
+ 
+-        if (!(style & (WS_CHILD | WS_POPUP))
++        if (!(style & (WS_CHILD | WS_POPUP | WS_CLIPCHILDREN))
+                 && !GetPropW(window, L"__wine_d3d_hwnd_target"))
+         {
+             swapchain->prefer_gl_present = TRUE;

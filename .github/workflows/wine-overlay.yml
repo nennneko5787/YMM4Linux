@@ -1,0 +1,51 @@
+name: Build patched Wine overlay
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-wine-overlay:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Wine build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential flex bison m4 patch xz-utils curl
+
+      - name: Cache Wine source and llvm-mingw downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/ymm4linux/wine-d2d1-dcomp-11.0-1428-g72a2955fc3-source.tar.xz
+            ~/.cache/ymm4linux/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64.tar.xz
+          key: ymm4linux-wine-downloads-${{ runner.os }}-${{ hashFiles('scripts/common.sh') }}
+
+      - name: Build patched Wine DLLs
+        run: |
+          ./scripts/build-wine.sh --no-install --package \
+            --output dist/ymm4linux-wine-overlay.tar.xz
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ymm4linux-wine-overlay
+          path: dist/ymm4linux-wine-overlay.tar.xz
+
+      - name: Attach overlay to GitHub Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --title "$tag" --generate-notes
+          fi
+          gh release upload "$tag" dist/ymm4linux-wine-overlay.tar.xz --clobber

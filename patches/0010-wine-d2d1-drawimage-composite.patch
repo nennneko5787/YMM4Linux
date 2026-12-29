@@ -1,0 +1,170 @@
+diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -12554,12 +12554,19 @@
+     "    if (i.uv1.x >= 0.0 && i.uv1.x <= 1.0 && i.uv1.y >= 0.0 && i.uv1.y <= 1.0)\n"
+     "        S = src1.SampleLevel(samp, i.uv1.xy, 0.0);\n"
+     "    float4 o;\n"
+-    "    if (mode == 0) o = S * D.a;\n"
+-    "    else if (mode == 1) o = D * S.a;\n"
+-    "    else if (mode == 2) o = S * D.a + D * (1.0 - S.a);\n"
+-    "    else if (mode == 3) o = D * S.a + S * (1.0 - D.a);\n"
+-    "    else if (mode == 4) o = S * (1.0 - D.a) + D * (1.0 - S.a);\n"
+-    "    else if (mode == 5)\n"
++    "    if (mode == 0) o = S + D * (1.0 - S.a);\n"
++    "    else if (mode == 1) o = D + S * (1.0 - D.a);\n"
++    "    else if (mode == 2) o = S * D.a;\n"
++    "    else if (mode == 3) o = D * S.a;\n"
++    "    else if (mode == 4) o = S * (1.0 - D.a);\n"
++    "    else if (mode == 5) o = D * (1.0 - S.a);\n"
++    "    else if (mode == 6) o = S * D.a + D * (1.0 - S.a);\n"
++    "    else if (mode == 7) o = D * S.a + S * (1.0 - D.a);\n"
++    "    else if (mode == 8) o = S * (1.0 - D.a) + D * (1.0 - S.a);\n"
++    "    else if (mode == 9) o = S + D;\n"
++    "    else if (mode == 10) o = S;\n"
++    "    else if (mode == 11) o = S;\n"
++    "    else if (mode == 12)\n"
+     "    {\n"
+     "        float3 inv = float3(D.a, D.a, D.a) - D.rgb;\n"
+     "        float3 rgb = lerp(D.rgb, inv, S.a);\n"
+@@ -15247,13 +15254,19 @@
+     memset(&cb, 0, sizeof(cb));
+     switch (composite_mode)
+     {
+-        case D2D1_COMPOSITE_MODE_SOURCE_IN: cb.mode = 0; break;
+-        case D2D1_COMPOSITE_MODE_DESTINATION_IN: cb.mode = 1; break;
+-        case D2D1_COMPOSITE_MODE_SOURCE_ATOP: cb.mode = 2; break;
+-        case D2D1_COMPOSITE_MODE_DESTINATION_ATOP: cb.mode = 3; break;
+-        case D2D1_COMPOSITE_MODE_XOR: cb.mode = 4; break;
+-        case D2D1_COMPOSITE_MODE_MASK_INVERT: cb.mode = 5; break;
+-        default: return E_NOTIMPL;
++        case D2D1_COMPOSITE_MODE_SOURCE_IN:
++        case D2D1_COMPOSITE_MODE_DESTINATION_IN:
++        case D2D1_COMPOSITE_MODE_SOURCE_OUT:
++        case D2D1_COMPOSITE_MODE_DESTINATION_OUT:
++        case D2D1_COMPOSITE_MODE_SOURCE_ATOP:
++        case D2D1_COMPOSITE_MODE_DESTINATION_ATOP:
++        case D2D1_COMPOSITE_MODE_XOR:
++        case D2D1_COMPOSITE_MODE_PLUS:
++        case D2D1_COMPOSITE_MODE_MASK_INVERT:
++            cb.mode = (UINT32)composite_mode;
++            break;
++        default:
++            return E_NOTIMPL;
+     }
+     ID2D1Effect_GetInput(effect, 0, &input0);
+     ID2D1Effect_GetInput(effect, 1, &input1);
+@@ -15439,6 +15452,91 @@
+         ID2D1Bitmap1_Release(&src_temp->ID2D1Bitmap1_iface);
+ }
+ 
++static void d2d_device_context_draw_image_composite_impl(ID2D1DeviceContext6 *iface,
++        ID2D1Image *image, const D2D1_POINT_2F *target_offset, const D2D1_RECT_F *image_rect,
++        D2D1_INTERPOLATION_MODE interpolation_mode, D2D1_COMPOSITE_MODE composite_mode)
++{
++    struct d2d_device_context *context = impl_from_ID2D1DeviceContext(iface);
++    struct d2d_bitmap *target, *src_temp = NULL, *out_temp = NULL, *bg_temp = NULL, *prev_target;
++    D2D1_SIZE_U prev_pixel_size;
++    D2D1_PIXEL_FORMAT prev_format;
++    D2D1_RECT_F full_rect, in_rects[2];
++    struct d2d_builtin_mode_cb cb;
++    ID3D11ShaderResourceView *srvs[2];
++    ID3D11DeviceContext *d3d_context;
++    static const float transparent[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++    HRESULT hr;
++
++    if (!image)
++        return;
++    d2d_device_context_flush_batches(context);
++    if (context->target.type != D2D_TARGET_BITMAP || !context->target.bitmap
++            || !context->pixel_size.width || !context->pixel_size.height)
++    {
++        ID2D1DeviceContext_DrawImage((ID2D1DeviceContext *)iface, image, target_offset,
++                image_rect, interpolation_mode, D2D1_COMPOSITE_MODE_SOURCE_OVER);
++        return;
++    }
++    target = context->target.bitmap;
++    if (FAILED(hr = d2d_device_context_ensure_builtin_effect_resources(context)))
++        return;
++    if (FAILED(hr = d2d_device_context_create_effect_target(context, target->pixel_size, &src_temp))
++            || !src_temp)
++        goto done;
++    if (FAILED(hr = d2d_device_context_create_effect_target(context, target->pixel_size, &out_temp))
++            || !out_temp)
++        goto done;
++    if (FAILED(hr = d2d_device_context_create_effect_target(context, target->pixel_size, &bg_temp))
++            || !bg_temp)
++        goto done;
++
++    ID3D11Device1_GetImmediateContext(context->d3d_device, &d3d_context);
++    ID3D11DeviceContext_CopyResource(d3d_context, bg_temp->resource, target->resource);
++    ID3D11DeviceContext_ClearRenderTargetView(d3d_context, src_temp->rtv, transparent);
++    ID3D11DeviceContext_Release(d3d_context);
++
++    prev_target = context->target.bitmap;
++    prev_pixel_size = context->pixel_size;
++    prev_format = context->desc.pixelFormat;
++    context->target.bitmap = src_temp;
++    context->pixel_size = src_temp->pixel_size;
++    context->desc.pixelFormat = src_temp->format;
++    ID2D1DeviceContext_DrawImage((ID2D1DeviceContext *)iface, image, target_offset, image_rect,
++            interpolation_mode, D2D1_COMPOSITE_MODE_SOURCE_OVER);
++    d2d_device_context_flush_batches(context);
++    context->target.bitmap = prev_target;
++    context->pixel_size = prev_pixel_size;
++    context->desc.pixelFormat = prev_format;
++
++    memset(&cb, 0, sizeof(cb));
++    cb.mode = (UINT32)composite_mode;
++    full_rect.left = 0.0f;
++    full_rect.top = 0.0f;
++    full_rect.right = (float)target->pixel_size.width;
++    full_rect.bottom = (float)target->pixel_size.height;
++    in_rects[0] = full_rect;
++    in_rects[1] = full_rect;
++    srvs[0] = bg_temp->srv;
++    srvs[1] = src_temp->srv;
++    hr = d2d_device_context_run_builtin_effect(context,
++            context->device->builtin_effect_ps_composite, srvs, 2, out_temp, NULL,
++            context->builtin_effect_sampler, &full_rect, in_rects, &cb, sizeof(cb));
++    if (SUCCEEDED(hr))
++    {
++        ID3D11Device1_GetImmediateContext(context->d3d_device, &d3d_context);
++        ID3D11DeviceContext_CopyResource(d3d_context, target->resource, out_temp->resource);
++        ID3D11DeviceContext_Release(d3d_context);
++    }
++
++done:
++    if (bg_temp)
++        ID2D1Bitmap1_Release(&bg_temp->ID2D1Bitmap1_iface);
++    if (out_temp)
++        ID2D1Bitmap1_Release(&out_temp->ID2D1Bitmap1_iface);
++    if (src_temp)
++        ID2D1Bitmap1_Release(&src_temp->ID2D1Bitmap1_iface);
++}
++
+ static void STDMETHODCALLTYPE d2d_device_context_DrawImage(ID2D1DeviceContext6 *iface, ID2D1Image *image,
+         const D2D1_POINT_2F *target_offset, const D2D1_RECT_F *image_rect, D2D1_INTERPOLATION_MODE interpolation_mode,
+         D2D1_COMPOSITE_MODE composite_mode)
+@@ -15468,8 +15566,20 @@
+         return;
+     }
+ 
++    if (context->target.type == D2D_TARGET_BITMAP
++            && composite_mode != D2D1_COMPOSITE_MODE_SOURCE_OVER
++            && composite_mode != D2D1_COMPOSITE_MODE_SOURCE_COPY
++            && composite_mode != D2D1_COMPOSITE_MODE_BOUNDED_SOURCE_COPY
++            && composite_mode <= D2D1_COMPOSITE_MODE_MASK_INVERT)
++    {
++        d2d_device_context_draw_image_composite_impl(iface, image, target_offset, image_rect,
++                interpolation_mode, composite_mode);
++        return;
++    }
++
+     if (composite_mode != D2D1_COMPOSITE_MODE_SOURCE_OVER
+-            && composite_mode != D2D1_COMPOSITE_MODE_SOURCE_COPY)
++            && composite_mode != D2D1_COMPOSITE_MODE_SOURCE_COPY
++            && composite_mode != D2D1_COMPOSITE_MODE_BOUNDED_SOURCE_COPY)
+         FIXME("Unhandled composite mode %#x.\n", composite_mode);
+ 
+     if (SUCCEEDED(ID2D1Image_QueryInterface(image, &IID_ID2D1Bitmap, (void **)&bitmap)))

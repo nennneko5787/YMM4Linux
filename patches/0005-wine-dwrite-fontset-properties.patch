@@ -1,0 +1,84 @@
+YMM4 font enumeration patch for giang17/wine DirectWrite (d2d1-dcomp-11.0)
+
+Base: https://github.com/giang17/wine branch d2d1-dcomp-11.0
+      release build-11.0-1428-g72a2955fc3 (Wine 11.0 based)
+      72a2955fc3f6ebabddff460865d9e4168bea94e1
+
+YMM4 builds its font list from IDWriteFactory6::GetSystemFontSet() and reads
+the weight/stretch/style family name, face name, weight, stretch and style
+properties for every face. Wine's IDWriteFontSet::GetPropertyValues only
+implemented full name, PostScript name, language tags and Win32 family name,
+so YMM4 skipped every font and showed an empty system font list.
+
+This adds:
+- WeightStretchStyleFamilyName / TypographicFamilyName (WWS/typographic
+  family names via opentype_get_font_familyname)
+- WeightStretchStyleFaceName (opentype_get_font_facename)
+- TypographicFaceName
+- Weight / Stretch / Style as DirectWrite-style decimal strings ("400",
+  "5", "0") with an empty locale
+Fonts themselves are the Linux fontconfig fonts Wine exports through the
+External Fonts / Windows NT Fonts registry keys, so any font installed on
+Linux (fc-list / ~/.local/share/fonts) is picked up by YMM4.
+
+This patch is licensed under the LGPL-2.1-or-later like Wine's dwrite sources.
+
+diff --git a/dlls/dwrite/font.c b/dlls/dwrite/font.c
+index 9fe52a5..d18ee17 100644
+--- a/dlls/dwrite/font.c
++++ b/dlls/dwrite/font.c
+@@ -7725,6 +7725,7 @@ static IDWriteLocalizedStrings * fontset_entry_get_property(struct dwrite_fontse
+ {
+     struct file_stream_desc stream_desc = { 0 };
+     IDWriteLocalizedStrings *value = NULL;
++    WCHAR facename[LF_FACESIZE];
+ 
+     assert(property > DWRITE_FONT_PROPERTY_ID_NONE && property <= DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FACE_NAME);
+ 
+@@ -7741,7 +7742,13 @@ static IDWriteLocalizedStrings * fontset_entry_get_property(struct dwrite_fontse
+     stream_desc.face_type = entry->face_type;
+     stream_desc.face_index = entry->face_index;
+ 
+-    if (property == DWRITE_FONT_PROPERTY_ID_FULL_NAME)
++    if (property == DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FAMILY_NAME)
++        opentype_get_font_familyname(&stream_desc, DWRITE_FONT_FAMILY_MODEL_WEIGHT_STRETCH_STYLE, &value);
++    else if (property == DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FAMILY_NAME)
++        opentype_get_font_familyname(&stream_desc, DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC, &value);
++    else if (property == DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FACE_NAME)
++        opentype_get_font_facename(&stream_desc, facename, &value);
++    else if (property == DWRITE_FONT_PROPERTY_ID_FULL_NAME)
+         opentype_get_font_info_strings(&stream_desc, DWRITE_INFORMATIONAL_STRING_FULL_NAME, &value);
+     else if (property == DWRITE_FONT_PROPERTY_ID_POSTSCRIPT_NAME)
+         opentype_get_font_info_strings(&stream_desc, DWRITE_INFORMATIONAL_STRING_POSTSCRIPT_NAME, &value);
+@@ -7751,6 +7758,31 @@ static IDWriteLocalizedStrings * fontset_entry_get_property(struct dwrite_fontse
+         opentype_get_font_info_strings(&stream_desc, DWRITE_INFORMATIONAL_STRING_SUPPORTED_SCRIPT_LANGUAGE_TAG, &value);
+     else if (property == DWRITE_FONT_PROPERTY_ID_WIN32_FAMILY_NAME)
+         opentype_get_font_info_strings(&stream_desc, DWRITE_INFORMATIONAL_STRING_WIN32_FAMILY_NAMES, &value);
++    else if (property == DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FACE_NAME)
++    {
++        if (FAILED(opentype_get_font_info_strings(&stream_desc, DWRITE_INFORMATIONAL_STRING_TYPOGRAPHIC_SUBFAMILY_NAMES, &value)))
++            opentype_get_font_facename(&stream_desc, facename, &value);
++    }
++    else if (property == DWRITE_FONT_PROPERTY_ID_WEIGHT
++            || property == DWRITE_FONT_PROPERTY_ID_STRETCH
++            || property == DWRITE_FONT_PROPERTY_ID_STYLE)
++    {
++        struct dwrite_font_props props;
++        WCHAR buffer[16];
++        UINT32 val;
++
++        opentype_get_font_properties(&stream_desc, &props);
++        if (property == DWRITE_FONT_PROPERTY_ID_WEIGHT)
++            val = props.weight;
++        else if (property == DWRITE_FONT_PROPERTY_ID_STRETCH)
++            val = props.stretch;
++        else
++            val = props.style;
++
++        swprintf(buffer, ARRAY_SIZE(buffer), L"%u", val);
++        if (SUCCEEDED(create_localizedstrings(&value)))
++            add_localizedstring(value, L"", buffer);
++    }
+     else
+         WARN("Unsupported property %u.\n", property);
+ 
