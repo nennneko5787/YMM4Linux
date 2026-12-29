@@ -9,7 +9,7 @@ Docker は使いません。Wine は [`giang17/wine`](https://github.com/giang17
 ## すぐに動かす
 
 ```bash
-git clone https://github.com/<your-account>/YMM4Linux.git
+git clone https://github.com/nennneko5787/YMM4Linux.git
 cd YMM4Linux
 ./setup
 ./ymm4
