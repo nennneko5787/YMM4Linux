@@ -1,0 +1,313 @@
+YMM4 Linux preview fix: retain and re-blit the last frame of plain
+FLIP/SEQUENTIAL child swapchains.
+
+Base: https://github.com/giang17/wine branch d2d1-dcomp-11.0
+      release build-11.0-1428-g72a2955fc3 (Wine 11.0 based)
+      72a2955fc3f6ebabddff460865d9e4168bea94e1
+
+YMM4's WinFormsHost preview renders through a FLIP_SEQUENTIAL swapchain on a
+child HWND.  The first paused frame can be presented before WPF has laid out
+or shown that child window; on Wine's GDI present path the later show/resize
+paint then leaves the child blank until a seek causes another Present().
+Keep the full-resolution source frame in a persistent DIB, subclass the child
+window, and re-blit the retained frame scaled to the current client rect on
+WM_PAINT / WM_SHOWWINDOW / WM_WINDOWPOSCHANGED / WM_SIZE (suppressing
+WM_ERASEBKGND once a frame exists).  This makes the initial frame visible
+without moving the seek bar.
+
+This patch is licensed under the LGPL-2.1-or-later like Wine's wined3d
+sources.
+
+diff --git a/dlls/wined3d/swapchain.c b/dlls/wined3d/swapchain.c
+--- a/dlls/wined3d/swapchain.c
++++ b/dlls/wined3d/swapchain.c
+@@ -28,7 +28,12 @@
+ WINE_DEFAULT_DEBUG_CHANNEL(d3d);
+ 
+ static void wined3d_swapchain_set_layer_sink(struct wined3d_swapchain *swapchain, BOOL add);
++static void swapchain_persist_cleanup(struct wined3d_swapchain *swapchain);
+ WINE_DECLARE_DEBUG_CHANNEL(d3d_perf);
++
++/* Serialises access to the persistent preview-frame DIB between the CS-thread
++ * present path and the window thread's paint/show/resize reblit. */
++static SRWLOCK swapchain_persist_lock = SRWLOCK_INIT;
+ 
+ /* Route top-level window presents through glXSwapBuffers instead of the GDI
+  * blit: the GDI path reads the whole backbuffer off the GPU into system
+@@ -246,6 +251,8 @@
+     free(swapchain->own_bits);
+     swapchain->own_bits = NULL;
+ 
++    swapchain_persist_cleanup(swapchain);
++
+     if (swapchain->comp_dc)
+     {
+         SelectObject(swapchain->comp_dc, swapchain->comp_old_bitmap);
+@@ -514,6 +521,8 @@
+ 
+     wined3d_cs_finish(swapchain->device->cs, WINED3D_CS_QUEUE_DEFAULT);
+ 
++    swapchain_persist_cleanup(swapchain);
++
+     if (swapchain->dc)
+         wined3d_release_dc(swapchain->win_handle, swapchain->dc);
+ 
+@@ -1597,6 +1606,211 @@
+     }
+ }
+ 
++#define WINE_PERSIST_FRAME_DC_PROP     L"__wine_persist_frame_dc"
++#define WINE_PERSIST_FRAME_SIZE_PROP   L"__wine_persist_frame_size"
++#define WINE_PERSIST_WNDPROC_PROP      L"__wine_persist_wndproc"
++#define WINE_PERSIST_ORIG_WNDPROC_PROP L"__wine_persist_orig_wndproc"
++
++static LRESULT CALLBACK swapchain_persist_wndproc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam);
++
++static void swapchain_persist_reblit(HWND hwnd)
++{
++    HDC frame_dc, window_dc;
++    RECT client;
++    LPARAM dims;
++    unsigned int width, height;
++
++    AcquireSRWLockExclusive(&swapchain_persist_lock);
++    frame_dc = (HDC)GetPropW(hwnd, WINE_PERSIST_FRAME_DC_PROP);
++    dims = (LPARAM)GetPropW(hwnd, WINE_PERSIST_FRAME_SIZE_PROP);
++    width = (unsigned int)(dims & 0xffff);
++    height = (unsigned int)((dims >> 16) & 0xffff);
++    if (frame_dc && width && height && GetClientRect(hwnd, &client)
++            && client.right > client.left && client.bottom > client.top
++            && (window_dc = GetDC(hwnd)))
++    {
++        StretchBlt(window_dc, 0, 0, client.right - client.left, client.bottom - client.top,
++                frame_dc, 0, 0, width, height, SRCCOPY);
++        ReleaseDC(hwnd, window_dc);
++    }
++    ReleaseSRWLockExclusive(&swapchain_persist_lock);
++}
++
++static LRESULT CALLBACK swapchain_persist_wndproc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
++{
++    WNDPROC orig = (WNDPROC)GetPropW(hwnd, WINE_PERSIST_ORIG_WNDPROC_PROP);
++    LRESULT result;
++
++    switch (message)
++    {
++        case WM_ERASEBKGND:
++            if (GetPropW(hwnd, WINE_PERSIST_FRAME_DC_PROP))
++                return 1;
++            break;
++
++        case WM_PAINT:
++            result = orig ? CallWindowProcW(orig, hwnd, message, wparam, lparam)
++                    : DefWindowProcW(hwnd, message, wparam, lparam);
++            swapchain_persist_reblit(hwnd);
++            ValidateRect(hwnd, NULL);
++            return 0;
++
++        case WM_SIZE:
++        case WM_SHOWWINDOW:
++        case WM_WINDOWPOSCHANGED:
++        case WM_ACTIVATE:
++        case WM_CHILDACTIVATE:
++            result = orig ? CallWindowProcW(orig, hwnd, message, wparam, lparam)
++                    : DefWindowProcW(hwnd, message, wparam, lparam);
++            swapchain_persist_reblit(hwnd);
++            return result;
++
++        case WM_NCDESTROY:
++            result = orig ? CallWindowProcW(orig, hwnd, message, wparam, lparam)
++                    : DefWindowProcW(hwnd, message, wparam, lparam);
++            RemovePropW(hwnd, WINE_PERSIST_FRAME_SIZE_PROP);
++            RemovePropW(hwnd, WINE_PERSIST_FRAME_DC_PROP);
++            RemovePropW(hwnd, WINE_PERSIST_ORIG_WNDPROC_PROP);
++            RemovePropW(hwnd, WINE_PERSIST_WNDPROC_PROP);
++            return result;
++    }
++
++    return orig ? CallWindowProcW(orig, hwnd, message, wparam, lparam)
++                : DefWindowProcW(hwnd, message, wparam, lparam);
++}
++
++static void swapchain_persist_cleanup(struct wined3d_swapchain *swapchain)
++{
++    HWND hwnd = swapchain->persist_hwnd;
++
++    AcquireSRWLockExclusive(&swapchain_persist_lock);
++    if (swapchain->persist_dc)
++    {
++        if (hwnd && IsWindow(hwnd))
++        {
++            if ((HDC)GetPropW(hwnd, WINE_PERSIST_FRAME_DC_PROP) == swapchain->persist_dc)
++            {
++                RemovePropW(hwnd, WINE_PERSIST_FRAME_DC_PROP);
++                RemovePropW(hwnd, WINE_PERSIST_FRAME_SIZE_PROP);
++            }
++            if (GetPropW(hwnd, WINE_PERSIST_WNDPROC_PROP) == (HANDLE)swapchain_persist_wndproc
++                    && GetWindowLongPtrW(hwnd, GWLP_WNDPROC) == (LONG_PTR)swapchain_persist_wndproc
++                    && !GetPropW(hwnd, WINE_PERSIST_FRAME_DC_PROP))
++            {
++                WNDPROC orig = (WNDPROC)GetPropW(hwnd, WINE_PERSIST_ORIG_WNDPROC_PROP);
++                SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)orig);
++                RemovePropW(hwnd, WINE_PERSIST_ORIG_WNDPROC_PROP);
++                RemovePropW(hwnd, WINE_PERSIST_WNDPROC_PROP);
++            }
++        }
++        SelectObject(swapchain->persist_dc, swapchain->persist_old_bitmap);
++        DeleteObject(swapchain->persist_bitmap);
++        DeleteDC(swapchain->persist_dc);
++        swapchain->persist_dc = NULL;
++        swapchain->persist_bitmap = NULL;
++        swapchain->persist_old_bitmap = NULL;
++        swapchain->persist_width = 0;
++        swapchain->persist_height = 0;
++    }
++    swapchain->persist_hwnd = NULL;
++    ReleaseSRWLockExclusive(&swapchain_persist_lock);
++}
++
++static void swapchain_persist_publish(struct wined3d_swapchain *swapchain, HDC src_dc,
++        const RECT *src_rect, unsigned int width, unsigned int height)
++{
++    HWND hwnd = swapchain->win_handle;
++    WNDPROC installed, orig;
++    HDC old_dc = NULL;
++    HBITMAP old_bitmap = NULL;
++    HGDIOBJ old_old_bitmap = NULL;
++    HBITMAP bitmap;
++    HGDIOBJ old_object;
++    HDC dc;
++    void *bits;
++    BITMAPINFO bmi;
++
++    if (!hwnd || !width || !height || !IsWindow(hwnd))
++        return;
++
++    AcquireSRWLockExclusive(&swapchain_persist_lock);
++
++    /* Keep the child window subclassed for its lifetime.  The preview HWND is
++     * owned by the UI thread while presents run on the render thread; Wine
++     * allows GWLP_WNDPROC changes within the process. */
++    if (GetPropW(hwnd, WINE_PERSIST_WNDPROC_PROP) != (HANDLE)swapchain_persist_wndproc)
++    {
++        installed = (WNDPROC)GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
++        if (installed && installed != swapchain_persist_wndproc
++                && (orig = (WNDPROC)SetWindowLongPtrW(hwnd, GWLP_WNDPROC,
++                        (LONG_PTR)swapchain_persist_wndproc)))
++        {
++            SetPropW(hwnd, WINE_PERSIST_ORIG_WNDPROC_PROP, (HANDLE)orig);
++            SetPropW(hwnd, WINE_PERSIST_WNDPROC_PROP, (HANDLE)swapchain_persist_wndproc);
++        }
++    }
++
++    if (!swapchain->persist_dc || swapchain->persist_width != width
++            || swapchain->persist_height != height)
++    {
++        memset(&bmi, 0, sizeof(bmi));
++        bmi.bmiHeader.biSize = sizeof(bmi.bmiHeader);
++        bmi.bmiHeader.biWidth = width;
++        bmi.bmiHeader.biHeight = -(int)height; /* top-down */
++        bmi.bmiHeader.biPlanes = 1;
++        bmi.bmiHeader.biBitCount = 32;
++        bmi.bmiHeader.biCompression = BI_RGB;
++
++        if (!(dc = CreateCompatibleDC(swapchain->dc)))
++        {
++            ReleaseSRWLockExclusive(&swapchain_persist_lock);
++            return;
++        }
++        if (!(bitmap = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &bits, NULL, 0)))
++        {
++            DeleteDC(dc);
++            ReleaseSRWLockExclusive(&swapchain_persist_lock);
++            return;
++        }
++        if (!(old_object = SelectObject(dc, bitmap)))
++        {
++            DeleteObject(bitmap);
++            DeleteDC(dc);
++            ReleaseSRWLockExclusive(&swapchain_persist_lock);
++            return;
++        }
++        old_dc = swapchain->persist_dc;
++        old_bitmap = swapchain->persist_bitmap;
++        old_old_bitmap = swapchain->persist_old_bitmap;
++        swapchain->persist_dc = dc;
++        swapchain->persist_bitmap = bitmap;
++        swapchain->persist_old_bitmap = old_object;
++        swapchain->persist_width = width;
++        swapchain->persist_height = height;
++        swapchain->persist_hwnd = hwnd;
++        if (old_dc)
++        {
++            SelectObject(old_dc, old_old_bitmap);
++            DeleteObject(old_bitmap);
++            DeleteDC(old_dc);
++        }
++    }
++
++    if (BitBlt(swapchain->persist_dc, 0, 0, width, height,
++            src_dc, src_rect->left, src_rect->top, SRCCOPY))
++    {
++        SetPropW(hwnd, WINE_PERSIST_FRAME_SIZE_PROP,
++                (HANDLE)(ULONG_PTR)MAKELPARAM(width, height));
++        SetPropW(hwnd, WINE_PERSIST_FRAME_DC_PROP, (HANDLE)swapchain->persist_dc);
++    }
++    else
++    {
++        WARN("Failed to retain preview frame for hwnd %p.\n", hwnd);
++    }
++
++    ReleaseSRWLockExclusive(&swapchain_persist_lock);
++}
++
+ static void swapchain_blit_gdi(struct wined3d_swapchain *swapchain,
+         struct wined3d_context *context, const RECT *src_rect, const RECT *dst_rect)
+ {
+@@ -1689,9 +1903,20 @@
+         unsigned int src_w = src_rect->right - src_rect->left;
+         unsigned int src_h = src_rect->bottom - src_rect->top;
+         BOOL fresh;
+-        HDC blit_dc = swapchain_get_blit_dc(swapchain, &fresh);
+-
+-        if (!StretchBlt(blit_dc, dst_rect->left, dst_rect->top, dst_w, dst_h,
++        HDC blit_dc;
++
++        /* Child flip/sequential swapchains (WinFormsHost preview) can present
++         * before the host has laid out or shown the child HWND, and Wine's
++         * window surface is then overwritten by layout/show paints.  Retain
++         * the full source frame and let the child subclass re-blit it on
++         * paint/show/resize so the first frame survives without another
++         * Present (which would otherwise only happen after a seek). */
++        if ((GetWindowLongW(swapchain->win_handle, GWL_STYLE) & WS_CHILD)
++                && src_w && src_h)
++            swapchain_persist_publish(swapchain, src_dc, src_rect, src_w, src_h);
++
++        blit_dc = swapchain_get_blit_dc(swapchain, &fresh);
++        if (dst_w && dst_h && !StretchBlt(blit_dc, dst_rect->left, dst_rect->top, dst_w, dst_h,
+                 src_dc, src_rect->left, src_rect->top, src_w, src_h, SRCCOPY))
+             ERR("Failed to blit.\n");
+         swapchain_release_blit_dc(swapchain, blit_dc, fresh);
+diff --git a/dlls/wined3d/wined3d_private.h b/dlls/wined3d/wined3d_private.h
+--- a/dlls/wined3d/wined3d_private.h
++++ b/dlls/wined3d/wined3d_private.h
+@@ -4165,6 +4165,19 @@
+     unsigned int comp_width;
+     unsigned int comp_height;
+ 
++    /* Last presented frame retained for plain FLIP/SEQUENTIAL child windows
++     * (the YMM4/WinFormsHost preview): Present() may run before WPF has laid
++     * out or shown the child HWND, and on Wine a later paint/show/resize would
++     * otherwise leave the window blank until the app presents again.  The
++     * original-resolution frame is kept in a DIB and re-blitted by a window
++     * subclass on paint/show/resize. */
++    HDC persist_dc;
++    HBITMAP persist_bitmap;
++    HGDIOBJ persist_old_bitmap;
++    unsigned int persist_width;
++    unsigned int persist_height;
++    HWND persist_hwnd;
++
+     /* Per-visual surface buffer (persistent, separate from comp_buffer) */
+     DWORD *surface_bits;
+     unsigned int surface_width;

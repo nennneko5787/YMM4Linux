@@ -103,6 +103,9 @@ GitHub Releases にパッチ済み Wine オーバーレイがアップロード�
 - 追加パッチ: `patches/0010-wine-d2d1-drawimage-composite.patch`
   - `DrawImage` に直接渡されるコンポジットモード（`DestinationOver` / `SourceIn` / `DestinationIn` / `SourceOut` / `DestinationOut` / `SourceAtop` / `DestinationAtop` / `XOR` / `Plus` / `MaskInvert`）を、背景スナップショット・一時ソース画像・コンポジットシェーダで実装しました
   - これによりアイテム／レイヤーのブレンド `Add` / `DestinationOver` / `DestinationOut` / `SourceAtop` / `XOR` / `MaskInvert`、`FillBackgroundEffect` の「背景のみ」（`DestinationOut`）、`FillBackgroundEffect` / `FillForegroundEffect` / `GradientEffect` のコンポジット系ブレンドが描画されます
+- 追加パッチ: `patches/0011-wine-wined3d-persistent-child-frame.patch`
+  - プレビュー用の `FLIP_SEQUENTIAL` 子ウィンドウスワップチェーンで、最後に描画したフレームをフル解像度の DIB に保持し、子ウィンドウをサブクラス化して `WM_PAINT` / `WM_SHOWWINDOW` / `WM_WINDOWPOSCHANGED` / `WM_SIZE` 時に現在のクライアント領域へ再描画します
+  - WPF が子ウィンドウをレイアウト・表示する前に最初のフレームが `Present` され、その後の描画でプレビューが白紙になっても、シークバーを動かさずに最初のフレームが表示されるようにします
 - 追加パッチ: `patches/0006-wine-wined3d-present-paths.patch`
   - WPF のハードウェア描画（D3D9）は `WS_CLIPCHILDREN` 付きトップレベルウィンドウとして作成されますが、Wine の子 HWND は親ウィンドウのサーフェスを共有するため、GL present で画面全体を上書きすると WinFormsHost のプレビュー子ウィンドウが消えて白くなります。`WS_CLIPCHILDREN` なトップレベルウィンドウは GDI present（子ウィンドウ領域をクリップするウィンドウ DC 経由の描画）を使うようにし、ハードウェア WPF でもプレビューが見えるようにします
   - YMM4 のプレビューは通常の子 HWND 上に `FLIP_SEQUENTIAL` スワップチェーンを作りますが、DirectComposition 用の一時 DIB 経由の合成パスを通っていました。DComp ターゲットではない通常ウィンドウでは、読み戻したバックバッファの DC からウィンドウ DC へ直接 `StretchBlt` するよう短絡し、毎フレームの余分な全画面コピーを削減します
@@ -164,6 +167,7 @@ MediaFoundation は使えませんが、YMM4 の **FFmpeg 出力プラグイン�
 
 - `./ymm4 --help`（終了コード 0）
 - GUI 起動、プロジェクト読込、ハードウェア WPF 描画、プレビュー表示（子 HWND の WinFormsHost プレビュー含む）
+- 起動直後・プロジェクトを開いた直後のプレビュー表示（シークバーを動かさずに最初のフレームを表示）
 - テキスト・背景図形のレイヤー合成、日本語（Linux の Noto Sans CJK JP TTC）描画
 - Linux インストール済みフォントの利用（fontconfig の M PLUS 1 Code・Noto Sans CJK JP / Noto Serif CJK JP などで描画確認。YMM4 のフォント一覧にも表示）
 - アイテムの X/Y/Zoom/Rotation/Opacity 変換
@@ -191,7 +195,7 @@ GitHub Releases 用のオーバーレイを作る場合:
   --output dist/ymm4linux-wine-overlay.tar.xz
 ```
 
-手動でビルドする場合、パッチは `patches/0004-wine-d2d1-fork-yymm4.patch`（d2d1）、`patches/0005-wine-dwrite-fontset-properties.patch`（dwrite）、`patches/0006-wine-wined3d-present-paths.patch`（wined3d）、`patches/0007-wine-d2d1-image-world-bounds.patch`（d2d1、`0004` の後）、`patches/0008-wine-d2d1-effects-support.patch`（d2d1、`0004` の後）、`patches/0009-wine-d2d1-filters.patch`（d2d1、`0008` の後）、`patches/0010-wine-d2d1-drawimage-composite.patch`（d2d1、`0009` の後）です。これらは `giang17/wine` の `d2d1-dcomp-11.0` ブランチ（リリース `build-11.0-1428-g72a2955fc3`、コミット `72a2955fc3f6ebabddff460865d9e4168bea94e1`）に対する差分です。
+手動でビルドする場合、パッチは `patches/0004-wine-d2d1-fork-yymm4.patch`（d2d1）、`patches/0005-wine-dwrite-fontset-properties.patch`（dwrite）、`patches/0006-wine-wined3d-present-paths.patch`（wined3d）、`patches/0007-wine-d2d1-image-world-bounds.patch`（d2d1、`0004` の後）、`patches/0008-wine-d2d1-effects-support.patch`（d2d1、`0004` の後）、`patches/0009-wine-d2d1-filters.patch`（d2d1、`0008` の後）、`patches/0010-wine-d2d1-drawimage-composite.patch`（d2d1、`0009` の後）、`patches/0011-wine-wined3d-persistent-child-frame.patch`（wined3d、`0006` の後）です。これらは `giang17/wine` の `d2d1-dcomp-11.0` ブランチ（リリース `build-11.0-1428-g72a2955fc3`、コミット `72a2955fc3f6ebabddff460865d9e4168bea94e1`）に対する差分です。
 
 ```bash
 git clone -b d2d1-dcomp-11.0 https://github.com/giang17/wine.git
@@ -204,6 +208,7 @@ git apply /path/to/YMM4Linux/patches/0009-wine-d2d1-filters.patch
 git apply /path/to/YMM4Linux/patches/0010-wine-d2d1-drawimage-composite.patch
 git apply /path/to/YMM4Linux/patches/0005-wine-dwrite-fontset-properties.patch
 git apply /path/to/YMM4Linux/patches/0006-wine-wined3d-present-paths.patch
+git apply /path/to/YMM4Linux/patches/0011-wine-wined3d-persistent-child-frame.patch
 ./configure --enable-archs=x86_64
 make -j$(nproc) dlls/d2d1/x86_64-windows/d2d1.dll \
                 dlls/dwrite/x86_64-windows/dwrite.dll dlls/dwrite/dwrite.so \
@@ -216,7 +221,7 @@ MinGW-w64 クロスコンパイラ（llvm-mingw の `x86_64-w64-mingw32-*` を P
 - `dlls/dwrite/x86_64-windows/dwrite.dll` → `runtime/wine-d2d1/lib/wine/x86_64-windows/dwrite.dll` と `prefix/drive_c/windows/system32/dwrite.dll`
 - `dlls/dwrite/dwrite.so` → `runtime/wine-d2d1/lib/wine/x86_64-unix/dwrite.so`
 - `dlls/wined3d/x86_64-windows/wined3d.dll` → `runtime/wine-d2d1/lib/wine/x86_64-windows/wined3d.dll` と `prefix/drive_c/windows/system32/wined3d.dll`
-- `printf '0010\n' > runtime/wine-d2d1/.ymm4-patch-revision`
+- `printf '0011\n' > runtime/wine-d2d1/.ymm4-patch-revision`
 
 配置後に `./scripts/setup.sh` を実行すると prefix 側も同期されます。
 
@@ -234,6 +239,6 @@ MinGW-w64 クロスコンパイラ（llvm-mingw の `x86_64-w64-mingw32-*` を P
 ライセンス:
 
 - スクリプト・`runtime/linux-ffmpeg.py`・`runtime/ffmpeg-shim/` など: MIT（`LICENSE`）
-- Wine 向けパッチ（`patches/0004`〜`0010`）: Wine 本体と同じ LGPL-2.1-or-later の派生著作物として扱ってください
+- Wine 向けパッチ（`patches/0004`〜`0011`）: Wine 本体と同じ LGPL-2.1-or-later の派生著作物として扱ってください
 - `patches/reference/`: YMM4M プロジェクトの MIT ライセンス（`patches/reference/LICENSE.YMM4M`）
 - YMM4 本体・Wine ランタイムのバイナリはこのリポジトリに含まれません。YMM4 の利用条件は公式配布元に従ってください

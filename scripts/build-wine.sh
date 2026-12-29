@@ -136,7 +136,7 @@ if [ ! -f "$SRC/.ymm4-patches" ] || [ "$(cat "$SRC/.ymm4-patches")" != "$PATCH_R
   tar -xJf "$SRC_ARCHIVE" --strip-components=1 -C "$SRC"
 
   # Order matters: 0004 is the base d2d1 fork patch, 0007-0010 build on it;
-  # dwrite/wined3d patches are independent but applied afterwards.
+  # dwrite/wined3d patches are applied afterwards and 0011 builds on 0006.
   PATCHES=(
     0004-wine-d2d1-fork-yymm4.patch
     0007-wine-d2d1-image-world-bounds.patch
@@ -145,6 +145,7 @@ if [ ! -f "$SRC/.ymm4-patches" ] || [ "$(cat "$SRC/.ymm4-patches")" != "$PATCH_R
     0010-wine-d2d1-drawimage-composite.patch
     0005-wine-dwrite-fontset-properties.patch
     0006-wine-wined3d-present-paths.patch
+    0011-wine-wined3d-persistent-child-frame.patch
   )
   for p in "${PATCHES[@]}"; do
     [ -f "$ROOT/patches/$p" ] || die "patch not found: patches/$p"
