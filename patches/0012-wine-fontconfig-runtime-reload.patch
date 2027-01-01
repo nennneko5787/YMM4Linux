@@ -1,0 +1,391 @@
+YMM4/Linux runtime fontconfig refresh for giang17/wine DirectWrite and win32u
+
+Base: https://github.com/giang17/wine branch d2d1-dcomp-11.0
+      release build-11.0-1428-g72a2955fc3 (Wine 11.0 based)
+      72a2955fc3f6ebabddff460865d9e4168bea94e1
+
+Linux fonts are exposed to Wine through fontconfig and the External Fonts
+registry keys. Previously those keys were only synchronized when a new
+wineserver started, so fonts installed while YMM4 was running were missing
+from DirectWrite's system font set even after clicking YMM4's font-list
+reload button.
+
+This adds:
+- A fingerprint of the fontconfig configuration/font directories, so the
+  expensive font-list re-enumeration only runs when something changed
+  (a font was added/removed, or fontconfig configuration changed).
+- A win32u syscall NtGdiRefreshFonts() that removes the old
+  fontconfig-enumerated GDI faces, rescans fontconfig (including
+  ~/.local/share/fonts without requiring a separate fc-cache run), and
+  synchronizes the External Fonts / Windows NT CurrentVersion Fonts keys.
+  DirectWrite observes the registry write time change and rebuilds its
+  cached system font set/collection.
+- DirectWrite's GetSystemFontSet() calls NtGdiRefreshFonts() so YMM4's
+  font-list reload button immediately picks up newly installed fonts while
+  the application stays running.
+
+This patch is licensed under the LGPL-2.1-or-later like Wine's source files.
+
+--- a/include/ntgdi.h
++++ b/include/ntgdi.h
+@@ -449,6 +449,7 @@
+                                            DWORD count, UINT function );
+ W32KAPI BOOL     WINAPI NtGdiPtInRegion( HRGN hrgn, INT x, INT y );
+ W32KAPI BOOL     WINAPI NtGdiPtVisible( HDC hdc, INT x, INT y );
++W32KAPI INT      WINAPI NtGdiRefreshFonts(void);
+ W32KAPI BOOL     WINAPI NtGdiRectInRegion( HRGN hrgn, const RECT *rect );
+ W32KAPI BOOL     WINAPI NtGdiRectVisible( HDC hdc, const RECT *rect );
+ W32KAPI BOOL     WINAPI NtGdiRectangle( HDC hdc, INT left, INT top, INT right, INT bottom );
+--- a/dlls/win32u/ntgdi_private.h
++++ b/dlls/win32u/ntgdi_private.h
+@@ -317,11 +317,13 @@
+ #define ADDFONT_VERTICAL_FONT 0x10
+ #define ADDFONT_EXTERNAL_FOUND 0x20
+ #define ADDFONT_WINE_FONT     0x40  /* from the Wine data directory (Wine's own Tahoma clones etc.) */
++#define ADDFONT_FONTCONFIG_FONT 0x80  /* enumerated from the host fontconfig database */
+ #define ADDFONT_AA_FLAGS(flags) ((flags) << 16)
+ 
+ struct font_backend_funcs
+ {
+     void  (*load_fonts)(void);
++    BOOL  (*fonts_changed)(void);
+     BOOL  (*enum_family_fallbacks)( UINT pitch_and_family, int index, WCHAR buffer[LF_FACESIZE] );
+     INT   (*add_font)( const WCHAR *file, UINT flags );
+     INT   (*add_mem_font)( void *ptr, SIZE_T size, UINT flags );
+--- a/dlls/win32u/freetype.c
++++ b/dlls/win32u/freetype.c
+@@ -130,6 +130,9 @@
+ #ifdef SONAME_LIBFONTCONFIG
+ #include <fontconfig/fontconfig.h>
+ MAKE_FUNCPTR(FcConfigSubstitute);
++MAKE_FUNCPTR(FcInitBringUptoDate);
++MAKE_FUNCPTR(FcConfigGetConfigFiles);
++MAKE_FUNCPTR(FcConfigGetConfigDirs);
+ MAKE_FUNCPTR(FcDefaultSubstitute);
+ MAKE_FUNCPTR(FcFontList);
+ MAKE_FUNCPTR(FcFontMatch);
+@@ -1148,6 +1151,83 @@
+ static FcPattern *pattern_serif;
+ static FcPattern *pattern_fixed;
+ static FcPattern *pattern_sans;
++static UINT64 fontconfig_fingerprint;
++static BOOL fontconfig_fingerprint_valid;
++
++static UINT64 fontconfig_hash_stat( const char *path, const struct stat *st )
++{
++    UINT64 h = 1469598103934665603ULL;
++    const unsigned char *p;
++
++    for (p = (const unsigned char *)path; *p; p++) h = (h ^ *p) * 1099511628211ULL;
++    h = (h ^ (UINT64)st->st_ino) * 1099511628211ULL;
++    h = (h ^ (UINT64)st->st_size) * 1099511628211ULL;
++    h = (h ^ (UINT64)st->st_mode) * 1099511628211ULL;
++#ifdef __linux__
++    h = (h ^ ((UINT64)st->st_mtim.tv_sec * 1000000000ULL + st->st_mtim.tv_nsec)) * 1099511628211ULL;
++    h = (h ^ ((UINT64)st->st_ctim.tv_sec * 1000000000ULL + st->st_ctim.tv_nsec)) * 1099511628211ULL;
++#else
++    h = (h ^ (UINT64)st->st_mtime) * 1099511628211ULL;
++    h = (h ^ (UINT64)st->st_ctime) * 1099511628211ULL;
++#endif
++    return h;
++}
++
++static void fontconfig_hash_path( const char *path, UINT64 *sum, unsigned int depth )
++{
++    struct stat st;
++    DIR *dir;
++    struct dirent *entry;
++    char child[4096];
++
++    if (stat( path, &st )) return;
++    *sum += fontconfig_hash_stat( path, &st ) | 1;
++    if (!S_ISDIR( st.st_mode ) || depth >= 32) return;
++    if (!(dir = opendir( path ))) return;
++    while ((entry = readdir( dir )))
++    {
++        if (!strcmp( entry->d_name, "." ) || !strcmp( entry->d_name, ".." )) continue;
++        if (snprintf( child, sizeof(child), "%s/%s", path, entry->d_name ) >= (int)sizeof(child)) continue;
++        fontconfig_hash_path( child, sum, depth + 1 );
++    }
++    closedir( dir );
++}
++
++static UINT64 fontconfig_calc_fingerprint(void)
++{
++    UINT64 sum = 1469598103934665603ULL;
++    FcConfig *config;
++    FcStrList *list;
++    const FcChar8 *path;
++
++    if (!fontconfig_enabled) return 0;
++
++    if (pFcInitBringUptoDate) pFcInitBringUptoDate();
++    if (!(config = pFcConfigGetCurrent())) return 0;
++
++    if (pFcConfigGetConfigDirs)
++    {
++        if ((list = pFcConfigGetConfigDirs( config )))
++        {
++            while ((path = pFcStrListNext( list ))) fontconfig_hash_path( (const char *)path, &sum, 0 );
++            pFcStrListDone( list );
++        }
++    }
++    if (pFcConfigGetConfigFiles)
++    {
++        if ((list = pFcConfigGetConfigFiles( config )))
++        {
++            while ((path = pFcStrListNext( list ))) fontconfig_hash_path( (const char *)path, &sum, 1 );
++            pFcStrListDone( list );
++        }
++    }
++    if ((list = pFcConfigGetFontDirs( config )))
++    {
++        while ((path = pFcStrListNext( list ))) fontconfig_hash_path( (const char *)path, &sum, 0 );
++        pFcStrListDone( list );
++    }
++    return sum;
++}
+ 
+ static UINT parse_aa_pattern( FcPattern *pattern )
+ {
+@@ -1275,6 +1355,12 @@
+     LOAD_FUNCPTR(FcStrSetMember);
+ #undef LOAD_FUNCPTR
+ 
++    /* Optional fontconfig entry points: keep working with older libraries that
++     * don't export the config-refresh helpers. */
++    pFcInitBringUptoDate = dlsym( fc_handle, "FcInitBringUptoDate" );
++    pFcConfigGetConfigFiles = dlsym( fc_handle, "FcConfigGetConfigFiles" );
++    pFcConfigGetConfigDirs = dlsym( fc_handle, "FcConfigGetConfigDirs" );
++
+     if (pFcInit())
+     {
+         FcPattern *pattern = pFcPatternCreate();
+@@ -1347,11 +1433,13 @@
+     FcConfig *config;
+ 
+     if (!fontconfig_enabled) return;
++    if (pFcInitBringUptoDate) pFcInitBringUptoDate();
+     if (!(config = pFcConfigGetCurrent())) goto done;
+     if (!(done_set = pFcStrSetCreate())) goto done;
+     if (!(dir_list = pFcConfigGetFontDirs( config ))) goto done;
+ 
+-    fontconfig_add_fonts_from_dir_list( config, dir_list, done_set, ADDFONT_EXTERNAL_FONT );
++    fontconfig_add_fonts_from_dir_list( config, dir_list, done_set,
++                                        ADDFONT_EXTERNAL_FONT | ADDFONT_FONTCONFIG_FONT );
+ 
+ done:
+     if (dir_list) pFcStrListDone( dir_list );
+@@ -1540,6 +1628,20 @@
+     return FALSE;
+ }
+ 
++static BOOL freetype_fonts_changed(void)
++{
++#ifdef SONAME_LIBFONTCONFIG
++    UINT64 fingerprint;
++
++    if (!fontconfig_enabled) return FALSE;
++    fingerprint = fontconfig_calc_fingerprint();
++    if (!fontconfig_fingerprint_valid) return TRUE;
++    return fingerprint != fontconfig_fingerprint;
++#else
++    return FALSE;
++#endif
++}
++
+ /*************************************************************
+  * freetype_load_fonts
+  */
+@@ -1547,6 +1649,8 @@
+ {
+ #ifdef SONAME_LIBFONTCONFIG
+     load_fontconfig_fonts();
++    fontconfig_fingerprint = fontconfig_calc_fingerprint();
++    fontconfig_fingerprint_valid = TRUE;
+ #elif defined(__APPLE__)
+     load_mac_fonts();
+ #elif defined(__ANDROID__)
+@@ -3932,6 +4036,7 @@
+ static const struct font_backend_funcs font_funcs =
+ {
+     freetype_load_fonts,
++    freetype_fonts_changed,
+     fontconfig_enum_family_fallbacks,
+     freetype_add_font,
+     freetype_add_mem_font,
+--- a/dlls/win32u/font.c
++++ b/dlls/win32u/font.c
+@@ -6858,10 +6858,12 @@
+                                            REG_OPTION_VOLATILE, &disposition );
+ 
+     if (disposition == REG_CREATED_NEW_KEY)
+-    {
+         load_registry_fonts();
+-        update_external_font_keys();
+-    }
++
++    /* Keep the External Fonts / DirectWrite registry in sync on every new
++     * process too: wineserver may outlive a YMM4 session, and fonts installed
++     * or removed in the meantime must be visible without restarting it. */
++    update_external_font_keys();
+ 
+     NtReleaseMutant( mutex, NULL );
+ 
+@@ -6880,6 +6882,67 @@
+     return dpi;
+ }
+ 
++static void remove_fontconfig_faces(void)
++{
++    struct gdi_font_family *family, *family_next;
++    struct gdi_font_face *face, *face_next;
++
++    WINE_RB_FOR_EACH_ENTRY_DESTRUCTOR( family, family_next, &family_name_tree,
++                                       struct gdi_font_family, name_entry )
++    {
++        family->refcount++;
++        LIST_FOR_EACH_ENTRY_SAFE( face, face_next, &family->faces, struct gdi_font_face, entry )
++        {
++            if (face->flags & ADDFONT_FONTCONFIG_FONT) release_face( face );
++        }
++        release_family( family );
++    }
++}
++
++/***********************************************************************
++ *           NtGdiRefreshFonts    (win32u.@)
++ *
++ * Re-scan the host fontconfig database and refresh the registry font list
++ * that DirectWrite consumes. Called by dwrite when an application reloads
++ * system fonts, e.g. YMM4's font-list reload button.
++ */
++INT WINAPI NtGdiRefreshFonts(void)
++{
++    OBJECT_ATTRIBUTES attr = { sizeof(attr) };
++    UNICODE_STRING name;
++    static WCHAR mutex_nameW[] =
++        {'\\','B','a','s','e','N','a','m','e','d','O','b','j','e','c','t','s',
++         '\\','_','_','W','I','N','E','_','F','O','N','T','_','M','U','T','E','X','_','_'};
++    HANDLE mutex;
++
++    if (!font_funcs || !wine_fonts_key) return 0;
++    if (!font_funcs->fonts_changed()) return 0;
++
++    attr.Attributes = OBJ_OPENIF;
++    attr.ObjectName = &name;
++    name.Buffer = mutex_nameW;
++    name.Length = name.MaximumLength = sizeof(mutex_nameW);
++    if (NtCreateMutant( &mutex, MUTEX_ALL_ACCESS, &attr, FALSE ) < 0) return 0;
++    NtWaitForSingleObject( mutex, FALSE, NULL );
++
++    if (!font_funcs->fonts_changed())
++    {
++        NtReleaseMutant( mutex, NULL );
++        NtClose( mutex );
++        return 0;
++    }
++
++    pthread_mutex_lock( &font_lock );
++    remove_fontconfig_faces();
++    font_funcs->load_fonts();
++    update_external_font_keys();
++    pthread_mutex_unlock( &font_lock );
++
++    NtReleaseMutant( mutex, NULL );
++    NtClose( mutex );
++    return 1;
++}
++
+ /***********************************************************************
+  *           NtGdiAddFontResourceW    (win32u.@)
+  */
+--- a/dlls/win32u/win32u.spec
++++ b/dlls/win32u/win32u.spec
+@@ -598,6 +598,7 @@
+ @ stdcall -syscall NtGdiPtVisible(long long long)
+ @ stub -syscall NtGdiQueryFontAssocInfo
+ @ stub -syscall NtGdiQueryFonts
++@ stdcall -syscall NtGdiRefreshFonts()
+ @ stdcall -syscall NtGdiRectInRegion(long ptr)
+ @ stdcall -syscall NtGdiRectVisible(long ptr)
+ @ stdcall -syscall NtGdiRectangle(long long long long long)
+--- a/dlls/win32u/win32syscalls.h
++++ b/dlls/win32u/win32syscalls.h
+@@ -1540,7 +1540,8 @@
+     SYSCALL_ENTRY( 0x1600, NtUserYieldTask, 0 ) \
+     SYSCALL_ENTRY( 0x1601, NtUserZapActiveAndFocus, 0 ) \
+     SYSCALL_ENTRY( 0x1602, NtValidateCompositionSurfaceHandle, 0 ) \
+-    SYSCALL_ENTRY( 0x1603, NtVisualCaptureBits, 0 )
++    SYSCALL_ENTRY( 0x1603, NtVisualCaptureBits, 0 ) \
++    SYSCALL_ENTRY( 0x1604, NtGdiRefreshFonts, 0 )
+ #ifdef _WIN64
+ #define ALL_SYSCALLS \
+     SYSCALL_ENTRY( 0x1000, NtBindCompositionSurface, 0 ) \
+@@ -3082,7 +3083,8 @@
+     SYSCALL_ENTRY( 0x1600, NtUserYieldTask, 0 ) \
+     SYSCALL_ENTRY( 0x1601, NtUserZapActiveAndFocus, 0 ) \
+     SYSCALL_ENTRY( 0x1602, NtValidateCompositionSurfaceHandle, 0 ) \
+-    SYSCALL_ENTRY( 0x1603, NtVisualCaptureBits, 0 )
++    SYSCALL_ENTRY( 0x1603, NtVisualCaptureBits, 0 ) \
++    SYSCALL_ENTRY( 0x1604, NtGdiRefreshFonts, 0 )
+ #else
+ #define ALL_SYSCALLS ALL_SYSCALLS32
+ #endif
+--- a/dlls/dwrite/main.c
++++ b/dlls/dwrite/main.c
+@@ -35,6 +35,8 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(dwrite);
+ 
++extern INT WINAPI NtGdiRefreshFonts(void);
++
+ HMODULE dwrite_module = 0;
+ HANDLE dwrite_heap;
+ static IDWriteFactory7 *shared_factory;
+@@ -2003,6 +2005,7 @@
+ {
+     TRACE("%p, %p.\n", iface, fontset);
+ 
++    NtGdiRefreshFonts();
+     return create_system_fontset(iface, &IID_IDWriteFontSet, (void **)fontset);
+ }
+ 
+@@ -2033,7 +2036,10 @@
+         FIXME("remote fonts are not supported\n");
+ 
+     if (check_for_updates)
++    {
+         FIXME("checking for system font updates not implemented\n");
++        NtGdiRefreshFonts();
++    }
+ 
+     return factory_get_system_collection(factory, DWRITE_FONT_FAMILY_MODEL_WEIGHT_STRETCH_STYLE,
+             &IID_IDWriteFontCollection1, (void **)collection);
+@@ -2190,6 +2196,7 @@
+     if (include_downloadable)
+         FIXME("Downloadable fonts are not supported.\n");
+ 
++    NtGdiRefreshFonts();
+     return create_system_fontset(iface, &IID_IDWriteFontSet1, (void **)fontset);
+ }
+ 
+@@ -2260,6 +2267,7 @@
+     if (include_downloadable)
+         FIXME("Downloadable fonts are not supported.\n");
+ 
++    NtGdiRefreshFonts();
+     return create_system_fontset(iface, &IID_IDWriteFontSet2, (void **)fontset);
+ }
+ 
+--- a/dlls/dwrite/Makefile.in
++++ b/dlls/dwrite/Makefile.in
+@@ -1,7 +1,7 @@
+ MODULE    = dwrite.dll
+ IMPORTLIB = dwrite
+ UNIXLIB   = dwrite.so
+-IMPORTS   = user32 gdi32 advapi32
++IMPORTS   = user32 gdi32 advapi32 win32u
+ UNIX_CFLAGS = $(FREETYPE_CFLAGS)
+ 
+ SOURCES = \

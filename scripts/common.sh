@@ -18,7 +18,7 @@ LLVM_MINGW_SHA256="7f4e94c4c3a22644d55d161c15c3c0cb4aae2373a83af87e460bb8c0af705
 YMM4_LITE_URL="https://files.manjubox.net/YukkuriMovieMaker_v4_Lite.zip"
 
 # Revision of patches/ applies to the Wine fork. Bump this whenever patches change.
-PATCH_REVISION="0011"
+PATCH_REVISION="0012"
 WINE_OVERLAY_ASSET="ymm4linux-wine-overlay.tar.xz"
 
 log() {
@@ -122,7 +122,9 @@ ymm4_wine_is_patched() {
     lib/wine/x86_64-windows/d2d1.dll \
     lib/wine/x86_64-windows/dwrite.dll \
     lib/wine/x86_64-windows/wined3d.dll \
-    lib/wine/x86_64-unix/dwrite.so
+    lib/wine/x86_64-windows/win32u.dll \
+    lib/wine/x86_64-unix/dwrite.so \
+    lib/wine/x86_64-unix/win32u.so
   do
     [ -s "$dir/$f" ] || return 1
   done

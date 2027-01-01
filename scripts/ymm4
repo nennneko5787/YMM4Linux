@@ -14,6 +14,7 @@ PREFIX="${YMM4_PREFIX:-$ROOT/prefix}"
 PATCHED_D2D1="$WINE_DIR/lib/wine/x86_64-windows/d2d1.dll"
 PATCHED_DWRITE="$WINE_DIR/lib/wine/x86_64-windows/dwrite.dll"
 PATCHED_WINED3D="$WINE_DIR/lib/wine/x86_64-windows/wined3d.dll"
+PATCHED_WIN32U="$WINE_DIR/lib/wine/x86_64-windows/win32u.dll"
 
 APP_DIR=""
 EXE_NAME="YukkuriMovieMaker.exe"
@@ -78,7 +79,8 @@ if [ ! -f "$PREFIX/system.reg" ] \
   || [ -e "$PREFIX/drive_c/windows/Fonts/NotoSansCJKjp-Regular.otf" ] \
   || ! cmp -s "$PATCHED_D2D1" "$PREFIX/drive_c/windows/system32/d2d1.dll" 2>/dev/null \
   || ! cmp -s "$PATCHED_DWRITE" "$PREFIX/drive_c/windows/system32/dwrite.dll" 2>/dev/null \
-  || ! cmp -s "$PATCHED_WINED3D" "$PREFIX/drive_c/windows/system32/wined3d.dll" 2>/dev/null; then
+  || ! cmp -s "$PATCHED_WINED3D" "$PREFIX/drive_c/windows/system32/wined3d.dll" 2>/dev/null \
+  || ! cmp -s "$PATCHED_WIN32U" "$PREFIX/drive_c/windows/system32/win32u.dll" 2>/dev/null; then
   "$ROOT/scripts/setup.sh"
 fi
 

@@ -42,7 +42,7 @@ while IFS= read -r entry; do
       ;;
     .ymm4-patch-revision|lib/|lib/wine/|lib/wine/x86_64-windows/|lib/wine/x86_64-unix/)
       ;;
-    lib/wine/x86_64-windows/d2d1.dll|lib/wine/x86_64-windows/dwrite.dll|lib/wine/x86_64-windows/wined3d.dll|lib/wine/x86_64-unix/dwrite.so)
+    lib/wine/x86_64-windows/d2d1.dll|lib/wine/x86_64-windows/dwrite.dll|lib/wine/x86_64-windows/wined3d.dll|lib/wine/x86_64-windows/win32u.dll|lib/wine/x86_64-unix/dwrite.so|lib/wine/x86_64-unix/win32u.so)
       ;;
     *)
       die "unexpected file in overlay archive: $entry"
@@ -60,10 +60,13 @@ for f in \
   lib/wine/x86_64-windows/d2d1.dll \
   lib/wine/x86_64-windows/dwrite.dll \
   lib/wine/x86_64-windows/wined3d.dll \
-  lib/wine/x86_64-unix/dwrite.so
+  lib/wine/x86_64-windows/win32u.dll \
+  lib/wine/x86_64-unix/dwrite.so \
+  lib/wine/x86_64-unix/win32u.so
 do
   [ -s "$WINE_DIR/$f" ] || die "overlay archive did not provide $f"
 done
 chmod 0755 "$WINE_DIR/lib/wine/x86_64-unix/dwrite.so"
+chmod 0755 "$WINE_DIR/lib/wine/x86_64-unix/win32u.so"
 ymm4_mark_wine_patched "$WINE_DIR"
 log "installed patched Wine overlay into $WINE_DIR"

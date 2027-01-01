@@ -12,6 +12,7 @@ PREFIX="${YMM4_PREFIX:-$ROOT/prefix}"
 PATCHED_D2D1="$WINE_DIR/lib/wine/x86_64-windows/d2d1.dll"
 PATCHED_DWRITE="$WINE_DIR/lib/wine/x86_64-windows/dwrite.dll"
 PATCHED_WINED3D="$WINE_DIR/lib/wine/x86_64-windows/wined3d.dll"
+PATCHED_WIN32U="$WINE_DIR/lib/wine/x86_64-windows/win32u.dll"
 
 if [ ! -x "$WINE" ] || [ ! -x "$WINESERVER" ]; then
   echo "Wine runtime not found: $WINE_DIR" >&2
@@ -28,6 +29,10 @@ if [ ! -f "$PATCHED_DWRITE" ]; then
 fi
 if [ ! -f "$PATCHED_WINED3D" ]; then
   echo "Patched wined3d.dll not found: $PATCHED_WINED3D" >&2
+  exit 2
+fi
+if [ ! -f "$PATCHED_WIN32U" ]; then
+  echo "Patched win32u.dll not found: $PATCHED_WIN32U" >&2
   exit 2
 fi
 
@@ -75,6 +80,9 @@ if ! cmp -s "$PATCHED_DWRITE" "$PREFIX/drive_c/windows/system32/dwrite.dll" 2>/d
 fi
 if ! cmp -s "$PATCHED_WINED3D" "$PREFIX/drive_c/windows/system32/wined3d.dll" 2>/dev/null; then
   cp -f "$PATCHED_WINED3D" "$PREFIX/drive_c/windows/system32/wined3d.dll"
+fi
+if ! cmp -s "$PATCHED_WIN32U" "$PREFIX/drive_c/windows/system32/win32u.dll" 2>/dev/null; then
+  cp -f "$PATCHED_WIN32U" "$PREFIX/drive_c/windows/system32/win32u.dll"
 fi
 
 # Older setups copied a bundled Noto Sans CJK JP OTF into the prefix. Fonts now

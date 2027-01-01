@@ -146,6 +146,7 @@ if [ ! -f "$SRC/.ymm4-patches" ] || [ "$(cat "$SRC/.ymm4-patches")" != "$PATCH_R
     0005-wine-dwrite-fontset-properties.patch
     0006-wine-wined3d-present-paths.patch
     0011-wine-wined3d-persistent-child-frame.patch
+    0012-wine-fontconfig-runtime-reload.patch
   )
   for p in "${PATCHES[@]}"; do
     [ -f "$ROOT/patches/$p" ] || die "patch not found: patches/$p"
@@ -171,13 +172,17 @@ make -C "$SRC" -j"$JOBS" \
   dlls/d2d1/x86_64-windows/d2d1.dll \
   dlls/dwrite/x86_64-windows/dwrite.dll \
   dlls/dwrite/dwrite.so \
-  dlls/wined3d/x86_64-windows/wined3d.dll
+  dlls/wined3d/x86_64-windows/wined3d.dll \
+  dlls/win32u/x86_64-windows/win32u.dll \
+  dlls/win32u/win32u.so
 
 D2D1_DLL="$SRC/dlls/d2d1/x86_64-windows/d2d1.dll"
 DWRITE_DLL="$SRC/dlls/dwrite/x86_64-windows/dwrite.dll"
 DWRITE_SO="$SRC/dlls/dwrite/dwrite.so"
 WINED3D_DLL="$SRC/dlls/wined3d/x86_64-windows/wined3d.dll"
-for f in "$D2D1_DLL" "$DWRITE_DLL" "$DWRITE_SO" "$WINED3D_DLL"; do
+WIN32U_DLL="$SRC/dlls/win32u/x86_64-windows/win32u.dll"
+WIN32U_SO="$SRC/dlls/win32u/win32u.so"
+for f in "$D2D1_DLL" "$DWRITE_DLL" "$DWRITE_SO" "$WINED3D_DLL" "$WIN32U_DLL" "$WIN32U_SO"; do
   [ -s "$f" ] || die "build output missing: $f"
 done
 
@@ -189,7 +194,9 @@ if [ "$DO_INSTALL" = 1 ]; then
     install -m 0644 "$D2D1_DLL" "$WINE_DIR/lib/wine/x86_64-windows/d2d1.dll"
     install -m 0644 "$DWRITE_DLL" "$WINE_DIR/lib/wine/x86_64-windows/dwrite.dll"
     install -m 0644 "$WINED3D_DLL" "$WINE_DIR/lib/wine/x86_64-windows/wined3d.dll"
+    install -m 0644 "$WIN32U_DLL" "$WINE_DIR/lib/wine/x86_64-windows/win32u.dll"
     install -m 0755 "$DWRITE_SO" "$WINE_DIR/lib/wine/x86_64-unix/dwrite.so"
+    install -m 0755 "$WIN32U_SO" "$WINE_DIR/lib/wine/x86_64-unix/win32u.so"
     ymm4_mark_wine_patched "$WINE_DIR"
     log "installed patched DLLs into $WINE_DIR"
   fi
@@ -202,7 +209,9 @@ if [ "$DO_PACKAGE" = 1 ]; then
   install -m 0644 "$D2D1_DLL" "$stage/lib/wine/x86_64-windows/d2d1.dll"
   install -m 0644 "$DWRITE_DLL" "$stage/lib/wine/x86_64-windows/dwrite.dll"
   install -m 0644 "$WINED3D_DLL" "$stage/lib/wine/x86_64-windows/wined3d.dll"
+  install -m 0644 "$WIN32U_DLL" "$stage/lib/wine/x86_64-windows/win32u.dll"
   install -m 0755 "$DWRITE_SO" "$stage/lib/wine/x86_64-unix/dwrite.so"
+  install -m 0755 "$WIN32U_SO" "$stage/lib/wine/x86_64-unix/win32u.so"
   printf '%s\n' "$PATCH_REVISION" > "$stage/.ymm4-patch-revision"
   tmp_out="${PACKAGE_OUT}.tmp.$$"
   tar -cJf "$tmp_out" -C "$stage" .ymm4-patch-revision lib

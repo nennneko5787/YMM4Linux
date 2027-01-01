@@ -18,7 +18,7 @@ cd YMM4Linux
 `./setup` が次を自動で行います（`./ymm4` を直接実行しても、足りないものがあれば同じセットアップが走ります）:
 
 1. `giang17/wine` のプリビルド Wine ランタイムをダウンロード・展開（`runtime/wine-d2d1/`）
-2. パッチ済み `d2d1.dll` / `dwrite.dll` / `wined3d.dll` を配置
+2. パッチ済み `d2d1.dll` / `dwrite.dll` / `wined3d.dll` / `win32u.dll` を配置
    - `dist/ymm4linux-wine-overlay.tar.xz`、GitHub Releases の最新アセット、または `YMM4_PATCHED_WINE_ARCHIVE` があればそれを使用
    - 無ければ固定リリースのソースから自動ビルド（初回のみ数分、`~/.cache/ymm4linux/` にキャッシュ）
 3. 公式 YMM4 Lite ZIP（`https://files.manjubox.net/YukkuriMovieMaker_v4_Lite.zip`）を展開（`YMM4-official/`）
@@ -113,10 +113,14 @@ GitHub Releases にパッチ済み Wine オーバーレイがアップロード�
   - Linux にインストールされたフォント（fontconfig / `~/.local/share/fonts` を含む）を Wine の External Fonts 経由で DirectWrite にそのまま列挙させます
   - YMM4 は `IDWriteFactory6::GetSystemFontSet()` の各フェイスから family / face / weight / stretch / style プロパティを読みますが、Wine の `IDWriteFontSet` は一部しか実装していなかったため、YMM4 のフォント一覧が空になっていました。不足していたプロパティを `opentype_get_font_familyname` / `opentype_get_font_facename` / `opentype_get_font_properties` から供給します
   - これにより YMM4 のフォント選択に Linux のシステムフォントや `M PLUS 1 Code` などが表示され、そのまま描画に使えます
+- 追加パッチ: `patches/0012-wine-fontconfig-runtime-reload.patch`
+  - fontconfig の設定・フォントディレクトリの変更（フォントの追加・削除、`~/.local/share/fonts` への配置、fontconfig 設定の変更）を軽量なフィンガープリントで検出し、変更時だけ GDI のフォント一覧を再スキャンして External Fonts / `CurrentVersion\Fonts` レジストリを更新します
+  - `win32u` に追加した `NtGdiRefreshFonts()` を DirectWrite の `GetSystemFontSet()` から呼び出すことで、YMM4 起動中に「フォント一覧の更新」ボタンを押したときも Linux 側の最新フォントが直接反映されます（`fc-cache` を別途実行していなくてもディレクトリ変更から再スキャンされます）
+  - 更新後はレジストリの更新時刻が変わるため、DirectWrite のシステムフォントセット／コレクションも再構築されます
 - `patches/reference/` に YMM4M プロジェクト（MIT）の参考パッチを同梱しています。`0004` のコマンドリスト再生・互換方針はこれを giang17/wine の d2d1 実装向けに移植したものです
 - `scripts/bootstrap.sh`: 初回セットアップ（Wine ランタイム取得、パッチ済み DLL 配置またはソースビルド、YMM4 取得、設定初期化）
-- `scripts/build-wine.sh`: 固定ソースから Wine の 3 DLL をビルドし、ランタイムへ配置または GitHub Releases 用オーバーレイを作成
-- `scripts/setup.sh`: prefix 作成、WPF ハードウェアレンダリング設定、パッチ済み `d2d1.dll` / `dwrite.dll` / `wined3d.dll` の配置、Linux の日本語フォントへの置換設定。フォントは同梱コピーせず、Linux の fontconfig にあるものをそのまま使います（旧セットアップが prefix にコピーした `NotoSansCJKjp-Regular.otf` は削除します）
+- `scripts/build-wine.sh`: 固定ソースから Wine の 4 DLL と Unix ライブラリをビルドし、ランタイムへ配置または GitHub Releases 用オーバーレイを作成
+- `scripts/setup.sh`: prefix 作成、WPF ハードウェアレンダリング設定、パッチ済み `d2d1.dll` / `dwrite.dll` / `wined3d.dll` / `win32u.dll` の配置、Linux の日本語フォントへの置換設定。フォントは同梱コピーせず、Linux の fontconfig にあるものをそのまま使います（旧セットアップが prefix にコピーした `NotoSansCJKjp-Regular.otf` は削除します）
 - 初回起動時に prefix やパッチ済み DLL が無い場合は `scripts/ymm4` が自動で `scripts/bootstrap.sh` / `scripts/setup.sh` を呼びます。`prefix/`・`runtime/wine-d2d1/`・`YMM4-official/` はリポジトリに含めず、各環境で再生成されます
 
 ### ハマりどころ（回避済み）
@@ -126,7 +130,7 @@ GitHub Releases にパッチ済み Wine オーバーレイがアップロード�
 - WPF はハードウェアレンダリングで動作します（`HKCU\Software\Microsoft\Avalon.Graphics\DisableHWAcceleration=0`）。D3D9/wined3d で描画し、`WS_CLIPCHILDREN` ウィンドウは GDI present 経由で子 HWND のプレビューをクリップ保持します（`0006` パッチ）。ソフトウェア WPF に戻したい場合のみ同キーを `1` にしてください。
 - DXVK は使いません（この Wine フォークの Direct2D/DXGI と競合するため）。Wine 標準の wined3d + llvmpipe/GPU で動きます。
 - Wayland ネイティブではなく X11/XWayland（`DISPLAY`）を使います。
-- フォントは Linux の fontconfig をそのまま利用します。Linux 側でフォントを追加した場合、Wine（`wineserver`）の次回起動時に External Fonts が再スキャンされ、YMM4 のフォント一覧にも反映されます。日本語の Windows フォント名（Meiryo / Yu Gothic 等）は `fc-match :lang=ja` のフォントへ置換されます。
+- フォントは Linux の fontconfig をそのまま利用します。Linux 側でフォントを追加・削除した場合、`~/.local/share/fonts` など fontconfig の対象ディレクトリに置くだけで検出されます（`fc-cache` は必須ではありません）。YMM4 のフォント選択ダイアログの更新ボタンを押すと、アプリを起動したままでも再スキャンされて一覧に反映されます。日本語の Windows フォント名（Meiryo / Yu Gothic 等）は `fc-match :lang=ja` のフォントへ置換されます。
 
 ## 高速エンコード（FFmpeg ハードウェアエンコーダ／Linux ブリッジ）
 
@@ -195,7 +199,7 @@ GitHub Releases 用のオーバーレイを作る場合:
   --output dist/ymm4linux-wine-overlay.tar.xz
 ```
 
-手動でビルドする場合、パッチは `patches/0004-wine-d2d1-fork-yymm4.patch`（d2d1）、`patches/0005-wine-dwrite-fontset-properties.patch`（dwrite）、`patches/0006-wine-wined3d-present-paths.patch`（wined3d）、`patches/0007-wine-d2d1-image-world-bounds.patch`（d2d1、`0004` の後）、`patches/0008-wine-d2d1-effects-support.patch`（d2d1、`0004` の後）、`patches/0009-wine-d2d1-filters.patch`（d2d1、`0008` の後）、`patches/0010-wine-d2d1-drawimage-composite.patch`（d2d1、`0009` の後）、`patches/0011-wine-wined3d-persistent-child-frame.patch`（wined3d、`0006` の後）です。これらは `giang17/wine` の `d2d1-dcomp-11.0` ブランチ（リリース `build-11.0-1428-g72a2955fc3`、コミット `72a2955fc3f6ebabddff460865d9e4168bea94e1`）に対する差分です。
+手動でビルドする場合、パッチは `patches/0004-wine-d2d1-fork-yymm4.patch`（d2d1）、`patches/0005-wine-dwrite-fontset-properties.patch`（dwrite）、`patches/0006-wine-wined3d-present-paths.patch`（wined3d）、`patches/0007-wine-d2d1-image-world-bounds.patch`（d2d1、`0004` の後）、`patches/0008-wine-d2d1-effects-support.patch`（d2d1、`0004` の後）、`patches/0009-wine-d2d1-filters.patch`（d2d1、`0008` の後）、`patches/0010-wine-d2d1-drawimage-composite.patch`（d2d1、`0009` の後）、`patches/0011-wine-wined3d-persistent-child-frame.patch`（wined3d、`0006` の後）、`patches/0012-wine-fontconfig-runtime-reload.patch`（win32u / dwrite、`0011` の後）です。これらは `giang17/wine` の `d2d1-dcomp-11.0` ブランチ（リリース `build-11.0-1428-g72a2955fc3`、コミット `72a2955fc3f6ebabddff460865d9e4168bea94e1`）に対する差分です。
 
 ```bash
 git clone -b d2d1-dcomp-11.0 https://github.com/giang17/wine.git
@@ -209,10 +213,12 @@ git apply /path/to/YMM4Linux/patches/0010-wine-d2d1-drawimage-composite.patch
 git apply /path/to/YMM4Linux/patches/0005-wine-dwrite-fontset-properties.patch
 git apply /path/to/YMM4Linux/patches/0006-wine-wined3d-present-paths.patch
 git apply /path/to/YMM4Linux/patches/0011-wine-wined3d-persistent-child-frame.patch
+git apply /path/to/YMM4Linux/patches/0012-wine-fontconfig-runtime-reload.patch
 ./configure --enable-archs=x86_64
 make -j$(nproc) dlls/d2d1/x86_64-windows/d2d1.dll \
                 dlls/dwrite/x86_64-windows/dwrite.dll dlls/dwrite/dwrite.so \
-                dlls/wined3d/x86_64-windows/wined3d.dll
+                dlls/wined3d/x86_64-windows/wined3d.dll \
+                dlls/win32u/x86_64-windows/win32u.dll dlls/win32u/win32u.so
 ```
 
 MinGW-w64 クロスコンパイラ（llvm-mingw の `x86_64-w64-mingw32-*` を PATH に通す）と、`flex` / `bison` / `m4` が必要です。生成物は次の場所に配置します。
@@ -221,7 +227,9 @@ MinGW-w64 クロスコンパイラ（llvm-mingw の `x86_64-w64-mingw32-*` を P
 - `dlls/dwrite/x86_64-windows/dwrite.dll` → `runtime/wine-d2d1/lib/wine/x86_64-windows/dwrite.dll` と `prefix/drive_c/windows/system32/dwrite.dll`
 - `dlls/dwrite/dwrite.so` → `runtime/wine-d2d1/lib/wine/x86_64-unix/dwrite.so`
 - `dlls/wined3d/x86_64-windows/wined3d.dll` → `runtime/wine-d2d1/lib/wine/x86_64-windows/wined3d.dll` と `prefix/drive_c/windows/system32/wined3d.dll`
-- `printf '0011\n' > runtime/wine-d2d1/.ymm4-patch-revision`
+- `dlls/win32u/x86_64-windows/win32u.dll` → `runtime/wine-d2d1/lib/wine/x86_64-windows/win32u.dll` と `prefix/drive_c/windows/system32/win32u.dll`
+- `dlls/win32u/win32u.so` → `runtime/wine-d2d1/lib/wine/x86_64-unix/win32u.so`
+- `printf '0012\n' > runtime/wine-d2d1/.ymm4-patch-revision`
 
 配置後に `./scripts/setup.sh` を実行すると prefix 側も同期されます。
 
